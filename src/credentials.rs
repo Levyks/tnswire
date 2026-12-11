@@ -50,7 +50,7 @@ pub struct Credentials {
 
 impl Credentials {
     /// A store where every user authenticates with `password` (the pre-list
-    /// behaviour). Used by the corpus harness and as `Config`'s default.
+    /// behaviour).
     pub fn with_fallback(password: impl Into<String>) -> Self {
         Self {
             users: HashMap::new(),
