@@ -285,3 +285,49 @@ async fn unknown_user_is_rejected() {
         Ok(_) => panic!("login of an unknown user must fail"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_oracledb_thin_client_connects_and_fetches() {
+    let (port, _seen, logins) = start_server().await;
+    wait_for_server(port).await;
+
+    let script = r#"
+import sys
+try:
+    import oracledb
+except Exception as exc:
+    print('SKIP:' + str(exc))
+    sys.exit(0)
+conn = oracledb.connect(user='scott', password='tiger', dsn=f'127.0.0.1:{sys.argv[1]}/XEPDB1')
+cur = conn.cursor()
+cur.execute('SELECT 42 FROM DUAL')
+print('RESULT', repr(cur.fetchall()), conn.version)
+cur.close()
+conn.close()
+"#;
+    let output = std::process::Command::new("python")
+        .arg("-c")
+        .arg(script)
+        .arg(port.to_string())
+        .output()
+        .expect("python executable should start");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "python-oracledb probe failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    if stdout.starts_with("SKIP:") {
+        eprintln!("python-oracledb not installed; skipping wire smoke test: {stdout}");
+        return;
+    }
+    assert!(
+        stdout.contains("RESULT [(42,)]"),
+        "unexpected python-oracledb output: {stdout}"
+    );
+    assert!(
+        stdout.contains("19.0.0.0.0"),
+        "python-oracledb did not observe the 19c persona: {stdout}"
+    );
+    assert_eq!(logins.lock().unwrap().len(), 1);
+}

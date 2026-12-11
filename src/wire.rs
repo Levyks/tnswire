@@ -2202,7 +2202,7 @@ fn decode_oracle_temporal(raw: &[u8], oracle_type: u8) -> Result<BindValue> {
         literal.push_str(&format!(".{micros:06}"));
     }
     if matches!(oracle_type, 181 | 231) && raw.len() >= 13 {
-        let tz_hour = i16::from(raw[11]) - 20;
+        let tz_hour = i16::from(raw[11] & 0x3f) - 20;
         let tz_minute = i16::from(raw[12]) - 60;
         literal.push_str(&format!(" {tz_hour:+03}:{:02}", tz_minute.unsigned_abs()));
         return Ok(BindValue::Temporal(format!("TIMESTAMPTZ '{literal}'")));
@@ -4511,9 +4511,10 @@ mod tests {
 
     use super::{
         BindValue, bind_postgres_parameters, decode_bind_value, decode_oracle_number,
-        encode_oracle_number_decimal, encode_oracle_number_i64, parse_auth_phase_one_request,
-        parse_execute_request, parse_execute_values_scan, parse_reexecute_cursor_id,
-        parse_reexecute_request, reexecute_prefetch, substitute_bind_values,
+        decode_oracle_temporal, encode_oracle_number_decimal, encode_oracle_number_i64,
+        parse_auth_phase_one_request, parse_execute_request, parse_execute_values_scan,
+        parse_reexecute_cursor_id, parse_reexecute_request, reexecute_prefetch,
+        substitute_bind_values,
     };
 
     /// Malformed / truncated / adversarial packet bodies must come back as an
@@ -4611,6 +4612,23 @@ mod tests {
         assert_eq!(reexecute_prefetch(&payload), Some(2));
         let req = parse_reexecute_request(&payload, "SELECT 1 FROM DUAL", &[]).unwrap();
         assert_eq!(req.prefetch, 2);
+    }
+
+    #[test]
+    fn oci_timestamp_tz_bind_masks_explicit_offset_bit() {
+        let raw = crate::encode::encode_oracle_timestamp_tz(
+            chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
+                .unwrap()
+                .and_hms_micro_opt(3, 4, 5, 6000)
+                .unwrap(),
+            (-5, 30),
+            true,
+        );
+        let value = decode_oracle_temporal(&raw, 181).unwrap();
+        assert_eq!(
+            value,
+            BindValue::Temporal("TIMESTAMPTZ '2024-01-02 03:04:05.006000 -05:30'".into())
+        );
     }
 
     #[test]
