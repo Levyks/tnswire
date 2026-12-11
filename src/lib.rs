@@ -1,0 +1,85 @@
+//! # tnswire
+//!
+//! A clean-room implementation of the Oracle database wire protocol (TNS
+//! transport + TTC/TTC-auth conversation), packaged as a reusable server
+//! library. It accepts connections from unmodified Oracle clients — the OCI
+//! thick driver, python-oracledb thin, ojdbc (Java), ODP.NET (.NET) and the
+//! Rust `oracle-rs` driver — and serves them from *any* backend through a
+//! small driver-neutral trait boundary.
+//!
+//! The crate was extracted from the wire-protocol core of
+//! [DbSaci](https://github.com/Levyks/dbsaci), an Oracle-to-PostgreSQL/MariaDB
+//! translation proxy. It contains **no** database drivers and **no** SQL
+//! translation: those are the backend implementor's business, plugged in
+//! through [`backend::OracleBackendFactory`].
+//!
+//! ## Architecture
+//!
+//! - [`server`] — the accepting server: TNS handshake, ANO/NA negotiation,
+//!   O5LOGON challenge/response authentication (11g MD5 and 12c PBKDF2
+//!   verifier families), and the complete TTC session loop (Execute,
+//!   REEXECUTE, Fetch, array DML, COMMIT/ROLLBACK, break/reset handling),
+//!   per-client dialect chosen from negotiated capabilities
+//!   ([`profile::WireProfile`]).
+//! - [`backend`] — the driver-neutral contract: implement
+//!   [`backend::OracleBackend`] / [`backend::OracleBackend`] and friends, plug
+//!   them into the server. Row values cross the boundary already encoded in
+//!   Oracle's TTC byte representation.
+//! - [`encode`] — Oracle wire value encoders a backend needs: DATE, TIMESTAMP,
+//!   TIMESTAMP WITH TIME ZONE (thin and OCI forms), INTERVAL, BINARY_FLOAT /
+//!   BINARY_DOUBLE (NUMBER lives in [`wire`]).
+//! - [`credentials`] — the local credential store. Oracle login is
+//!   challenge/response, so the server must hold the cleartext-equivalent
+//!   password locally to verify the proof; [`credentials::CredentialSource`]
+//!   is the lookup boundary.
+//! - [`tns`], [`wire`], [`ttc`], [`buffer`] — the low-level byte codecs:
+//!   TNS packet framing, TTC message builders/parsers, the TTC type
+//!   reader/writer. These are exposed because backend implementors need the
+//!   value encoders and column metadata types; their exact item-level surface
+//!   should be treated as unstable and may change between minor versions.
+//!
+//! ## Minimal example
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use tnswire::backend::{LoginContext, OracleBackend, OracleBackendFactory};
+//! use tnswire::credentials::Credentials;
+//! use tnswire::server::{OracleVersion, Server, ServerConfig};
+//!
+//! # struct MyFactory;
+//! # #[async_trait::async_trait]
+//! # impl OracleBackendFactory for MyFactory {
+//! #     async fn open_session(&self, login: LoginContext)
+//! #         -> tnswire::error::Result<Arc<dyn OracleBackend>> { todo!() }
+//! # }
+//! # async fn run() -> tnswire::error::Result<()> {
+//! let mut creds = Credentials::default();
+//! creds.insert("scott", "tiger");
+//! let config = ServerConfig {
+//!     listen_addr: "0.0.0.0:1521".into(),
+//!     credentials: Arc::new(creds),
+//!     oracle_version: OracleVersion::V19c,
+//!     ..Default::default()
+//! };
+//! Server::new(config, Arc::new(MyFactory)).run().await
+//! # }
+//! ```
+
+pub mod auth;
+pub mod backend;
+pub mod buffer;
+pub mod credentials;
+pub mod encode;
+pub mod error;
+pub mod profile;
+pub mod server;
+pub mod tls;
+pub mod tns;
+pub mod ttc;
+pub mod wire;
+
+pub use backend::{DescribeCaps, LoginContext, OracleBackend, OracleBackendFactory, OracleCursor};
+pub use credentials::{CredentialSource, Credentials};
+pub use error::{Error, Result};
+pub use server::{OracleVersion, Server, ServerConfig};
+pub use wire::{BindStyle, BindValue, ColumnMeta};

@@ -1,0 +1,287 @@
+//! End-to-end test: a real Oracle client driver (`oracle-rs`, pure Rust — no
+//! external Oracle or database server involved) against a `tnswire` server
+//! backed by a mock in-memory backend.
+//!
+//! Exercises the full wire path: TNS handshake, O5LOGON challenge/response
+//! authentication, Execute/Fetch for a query, DML row counts, bind values,
+//! backend error mapping and login rejection.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use oracle_rs::{Config as OracleConfig, Connection as OracleConnection, Value};
+use tnswire::backend::{
+    DescribeCaps, LoginContext, OracleBackend, OracleBackendFactory, OracleCursor,
+};
+use tnswire::credentials::Credentials;
+use tnswire::error::{Error, Result};
+use tnswire::server::{OracleVersion, Server, ServerConfig};
+use tnswire::wire::{self, BindValue, ColumnMeta};
+
+// ---------------------------------------------------------------------------
+// Mock backend: understands a tiny fixed SQL vocabulary in Oracle dialect.
+// ---------------------------------------------------------------------------
+
+/// Every `(sql, binds)` the mock backend was asked to run, for assertions.
+type SeenLog = Arc<Mutex<Vec<(String, Vec<BindValue>)>>>;
+
+struct MockCursor {
+    columns: Vec<ColumnMeta>,
+    rows: VecDeque<Vec<Option<Vec<u8>>>>,
+}
+
+#[async_trait::async_trait]
+impl OracleCursor for MockCursor {
+    fn columns(&self) -> &[ColumnMeta] {
+        &self.columns
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
+        let mut out = Vec::new();
+        while out.len() < n {
+            let Some(row) = self.rows.pop_front() else {
+                break;
+            };
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    async fn finish(&mut self) {
+        self.rows.clear();
+    }
+}
+
+struct MockBackend {
+    seen: SeenLog,
+}
+
+impl MockBackend {
+    fn record(&self, sql: &str, binds: &[BindValue]) {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((sql.to_string(), binds.to_vec()));
+    }
+
+    /// Rows for `SELECT <n> FROM DUAL` — one NUMBER column, one row.
+    fn dual_cursor(sql: &str) -> Box<dyn OracleCursor> {
+        let n: i64 = sql
+            .split_whitespace()
+            .nth(1)
+            .and_then(|tok| tok.parse().ok())
+            .unwrap_or(1);
+        Box::new(MockCursor {
+            columns: vec![ColumnMeta::number("N", 38, 0)],
+            rows: VecDeque::from(vec![vec![Some(wire::encode_oracle_number_i64(n))]]),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl OracleBackend for MockBackend {
+    async fn open_cursor(
+        &self,
+        sql: &str,
+        binds: &[BindValue],
+        _caps: DescribeCaps,
+    ) -> Result<Box<dyn OracleCursor>> {
+        self.record(sql, binds);
+        let upper = sql.to_ascii_uppercase();
+        if upper.contains("MISSING") {
+            return Err(Error::backend("42P01: table \"missing\" does not exist"));
+        }
+        Ok(Self::dual_cursor(sql))
+    }
+
+    async fn execute_simple(&self, sql: &str, binds: &[BindValue]) -> Result<u64> {
+        self.record(sql, binds);
+        let upper = sql.to_ascii_uppercase();
+        if upper.contains("MISSING") {
+            return Err(Error::backend("42P01: table \"missing\" does not exist"));
+        }
+        if upper.starts_with("INSERT") {
+            return Ok(3);
+        }
+        Ok(0)
+    }
+
+    async fn execute_ddl(&self, sql: &str, binds: &[BindValue]) -> Result<u64> {
+        self.record(sql, binds);
+        Ok(0)
+    }
+
+    async fn execute_returning(
+        &self,
+        sql: &str,
+        binds: &[BindValue],
+    ) -> Result<(u64, Vec<Vec<Option<Vec<u8>>>>)> {
+        self.record(sql, binds);
+        Ok((1, Vec::new()))
+    }
+
+    async fn cancel(&self) {}
+}
+
+struct MockFactory {
+    seen: SeenLog,
+    logins: Arc<Mutex<Vec<LoginContext>>>,
+}
+
+#[async_trait::async_trait]
+impl OracleBackendFactory for MockFactory {
+    async fn open_session(&self, login: LoginContext) -> Result<Arc<dyn OracleBackend>> {
+        // The factory receives the verified cleartext-equivalent password.
+        assert_eq!(login.password, "tiger");
+        assert_eq!(login.oracle_version, OracleVersion::V19c);
+        self.logins.lock().unwrap().push(login);
+        Ok(Arc::new(MockBackend {
+            seen: self.seen.clone(),
+        }))
+    }
+}
+
+/// Start a server on an ephemeral port; return its port and the mock state.
+async fn start_server() -> (u16, SeenLog, Arc<Mutex<Vec<LoginContext>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let logins = Arc::new(Mutex::new(Vec::new()));
+    let mut creds = Credentials::default();
+    creds.insert("scott", "tiger");
+    let config = ServerConfig {
+        credentials: Arc::new(creds),
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let factory = Arc::new(MockFactory {
+        seen: seen.clone(),
+        logins: logins.clone(),
+    });
+    tokio::spawn(async move {
+        Server::new(config, factory)
+            .run_with_listener(listener)
+            .await
+    });
+    (port, seen, logins)
+}
+
+async fn connect(port: u16, user: &str, password: &str) -> oracle_rs::Result<OracleConnection> {
+    let cfg = OracleConfig::new("127.0.0.1", port, "XEPDB1", user, password);
+    OracleConnection::connect_with_config(cfg).await
+}
+
+/// Wait until the spawned server task is accepting TCP connections, so client
+/// connects fail only for the reason under test.
+async fn wait_for_server(port: u16) {
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("server did not start listening on port {port}");
+}
+
+#[tokio::test]
+async fn oracle_rs_client_runs_queries_dml_and_binds() {
+    let (port, seen, logins) = start_server().await;
+
+    wait_for_server(port).await;
+    let conn = connect(port, "scott", "tiger")
+        .await
+        .expect("oracle-rs connects through tnswire");
+
+    // The factory saw the verified login.
+    assert_eq!(logins.lock().unwrap().len(), 1);
+    assert_eq!(logins.lock().unwrap()[0].username.to_uppercase(), "SCOTT");
+
+    // Query: one row, NUMBER value 1.
+    let result = conn.query("SELECT 1 FROM DUAL", &[]).await.unwrap();
+    assert_eq!(result.rows.len(), 1);
+    // oracle-rs surfaces a thin-describe NUMBER value as its Number/Integer
+    // or plain String representation depending on the column metadata path;
+    // what matters is the value crossing the wire correctly.
+    match result.rows[0].get(0) {
+        Some(Value::Number(n)) => assert_eq!(n.as_str(), "1"),
+        Some(Value::Integer(v)) => assert_eq!(*v, 1),
+        Some(Value::String(s)) => assert_eq!(s, "1"),
+        other => panic!("unexpected value for SELECT 1 FROM DUAL: {other:?}"),
+    }
+
+    // DML row count.
+    let affected = conn
+        .execute_dml_sql("INSERT INTO t (a) VALUES (:1)", &[Value::Integer(5)])
+        .await
+        .unwrap();
+    assert_eq!(affected, 3);
+
+    // The bind value reached the backend, with the `:1` placeholder preserved
+    // (the default PassThrough bind style).
+    let seen = seen.lock().unwrap();
+    let insert = seen
+        .iter()
+        .find(|(sql, _)| sql.starts_with("INSERT"))
+        .expect("the INSERT reached the backend");
+    assert!(
+        insert.0.contains(":1"),
+        "pass-through keeps the oracle placeholder: {}",
+        insert.0
+    );
+    assert_eq!(insert.1.len(), 1, "one bind value was collected");
+    assert!(
+        !matches!(insert.1[0], BindValue::Null),
+        "the bind carried the integer value, got {:?}",
+        insert.1[0]
+    );
+}
+
+#[tokio::test]
+async fn backend_sqlstate_errors_surface_as_ora_codes() {
+    let (port, _seen, _logins) = start_server().await;
+    wait_for_server(port).await;
+    let conn = connect(port, "scott", "tiger").await.expect("connect");
+    let err = conn
+        .query("SELECT * FROM missing", &[])
+        .await
+        .expect_err("querying a missing table must fail");
+    let text = err.to_string();
+    assert!(
+        text.contains("ORA-00942") || text.contains("942"),
+        "SQLSTATE 42P01 maps to ORA-00942, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn wrong_password_is_rejected_with_ora_01017() {
+    let (port, _seen, logins) = start_server().await;
+    wait_for_server(port).await;
+    let err = match connect(port, "scott", "wrong").await {
+        Err(e) => e,
+        Ok(_) => panic!("login with a wrong password must fail"),
+    };
+    // oracle-rs renders ORA-01017 as "invalid username or password" (no code).
+    let text = err.to_string();
+    assert!(
+        text.contains("1017") || text.contains("invalid username"),
+        "expected ORA-01017, got: {text}"
+    );
+    // Authentication failed, so the factory was never invoked.
+    assert!(logins.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unknown_user_is_rejected() {
+    let (port, _seen, _logins) = start_server().await;
+    wait_for_server(port).await;
+    match connect(port, "nobody", "tiger").await {
+        Err(_) => {}
+        Ok(_) => panic!("login of an unknown user must fail"),
+    }
+}

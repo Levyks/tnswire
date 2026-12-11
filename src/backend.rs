@@ -1,0 +1,265 @@
+//! Driver-neutral backend contract.
+//!
+//! The wire server knows nothing about the database behind it. After a client
+//! authenticates, the configured [`OracleBackendFactory`] is asked for a
+//! session backend; everything the session loop needs is expressed through
+//! [`OracleBackend`] / [`OracleCursor`], with row values already encoded in
+//! Oracle's TTC byte representation (see [`crate::encode`] and
+//! [`crate::wire::encode_oracle_number_decimal`]).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use crate::error::Result;
+use crate::profile::WireProfile;
+use crate::server::OracleVersion;
+
+// The value/metadata types crossing the backend boundary, re-exported here so
+// implementors only need `tnswire::backend`.
+pub use crate::wire::{BindStyle, BindValue, BoundSql, ColumnMeta};
+
+/// Everything the wire server learned while authenticating a client, handed
+/// to the factory so it can open the right backend session.
+///
+/// Oracle authentication is challenge/response: the password never crosses
+/// the wire, but the server holds the cleartext-equivalent password locally
+/// (see [`crate::credentials`]) and has verified the client's proof against
+/// it, so `password` here is safe to use for opening the backend connection.
+#[derive(Debug, Clone)]
+pub struct LoginContext {
+    /// The Oracle username the client logged in with.
+    pub username: String,
+    /// The locally held, verified password for `username`.
+    pub password: String,
+    /// The client's TCP peer address.
+    pub peer_addr: SocketAddr,
+    /// The Oracle release this server impersonates on the wire.
+    pub oracle_version: OracleVersion,
+    /// The server's session counter id for this connection.
+    pub session_id: u64,
+    /// What the client negotiated in the TTC handshake (OCI dialect, describe
+    /// framing, response-completion expectations). Backends that encode
+    /// `TIMESTAMP WITH TIME ZONE` values need `profile.oci_dialect()`; the
+    /// describe-fidelity caps are already digested into [`DescribeCaps`] and
+    /// passed to [`OracleBackend::open_cursor`].
+    pub profile: WireProfile,
+}
+
+/// Factory boundary invoked once per connection, after successful
+/// authentication. Implementations typically open a backend database
+/// connection with the verified credentials and wrap it in their
+/// [`OracleBackend`] implementation.
+#[async_trait::async_trait]
+pub trait OracleBackendFactory: Send + Sync {
+    async fn open_session(&self, login: LoginContext) -> Result<Arc<dyn OracleBackend>>;
+}
+
+/// Backend operations required by the Oracle session loop. Keeping this
+/// contract separate from a driver prevents the wire protocol from acquiring
+/// backend-specific assumptions.
+///
+/// All `sql` arguments arrive with client bind placeholders already rewritten
+/// according to [`OracleBackend::bind_style`] and passed through
+/// [`OracleBackend::translate`]. Values in `binds` are typed Oracle bind
+/// values; how they are handed to the backend driver is the implementor's
+/// business.
+#[async_trait::async_trait]
+pub trait OracleBackend: Send + Sync {
+    async fn open_cursor(
+        &self,
+        sql: &str,
+        binds: &[BindValue],
+        caps: DescribeCaps,
+    ) -> Result<Box<dyn OracleCursor>>;
+    async fn execute_simple(&self, sql: &str, binds: &[BindValue]) -> Result<u64>;
+    async fn execute_ddl(&self, sql: &str, binds: &[BindValue]) -> Result<u64>;
+    async fn execute_returning(
+        &self,
+        sql: &str,
+        binds: &[BindValue],
+    ) -> Result<(u64, Vec<Vec<Option<Vec<u8>>>>)>;
+    async fn cancel(&self);
+
+    /// Run one DML statement for many bind rows (array DML / JDBC batch);
+    /// returns the summed row count. Stops at the first failing row, whose
+    /// error is returned; the rows before it stay applied (Oracle).
+    async fn execute_batch(&self, sql: &str, rows: &[Vec<BindValue>]) -> Result<u64> {
+        let mut total = 0;
+        for row in rows {
+            total += self.execute_simple(sql, row).await?;
+        }
+        Ok(total)
+    }
+
+    /// Commit the session's transaction.
+    async fn commit(&self) -> Result<()> {
+        self.execute_simple("COMMIT", &[]).await.map(|_| ())
+    }
+
+    /// Roll back the session's transaction.
+    async fn rollback(&self) -> Result<()> {
+        self.execute_simple("ROLLBACK", &[]).await.map(|_| ())
+    }
+
+    /// Whether open cursors stay fetchable across COMMIT/ROLLBACK (Oracle's
+    /// behaviour for non-`FOR UPDATE` queries). When `false`, the session loop
+    /// closes them on commit and a later fetch gets ORA-01002.
+    fn cursors_survive_commit(&self) -> bool {
+        false
+    }
+
+    /// The backend connection is gone with uncommitted work; the session
+    /// loop closes the client connection (the client sees ORA-03113).
+    fn session_lost(&self) -> bool {
+        false
+    }
+
+    /// Statements the backend handles itself, before translation (session
+    /// settings, transaction control). `None`: translate and execute as usual.
+    async fn session_statement(&self, _oracle_sql: &str) -> Option<Result<u64>> {
+        None
+    }
+
+    /// How the session loop rewrites Oracle `:name` / `:1` bind placeholders
+    /// before handing SQL to this backend. The default,
+    /// [`BindStyle::PassThrough`], leaves the placeholders untouched and
+    /// collects the bind values in order of first appearance, leaving all
+    /// placeholder handling to the implementor.
+    fn bind_style(&self) -> BindStyle {
+        BindStyle::PassThrough
+    }
+
+    /// Translate client SQL (binds already replaced by placeholders) into the
+    /// backend's dialect. Fully the implementor's responsibility: the wire
+    /// crate does no SQL translation itself. The default passes the statement
+    /// through unchanged, which is correct for backends that already speak
+    /// the Oracle dialect or that translate inside their execute methods.
+    async fn translate(&self, oracle_sql: &str, _binds: &[BindValue]) -> Result<String> {
+        Ok(oracle_sql.to_string())
+    }
+}
+
+/// Cursor contract exposed to the wire layer. Values are already encoded in
+/// Oracle's TTC representation, so the wire layer remains driver-neutral.
+#[async_trait::async_trait]
+pub trait OracleCursor: Send {
+    fn columns(&self) -> &[ColumnMeta];
+    fn is_exhausted(&self) -> bool;
+    async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>>;
+    async fn finish(&mut self);
+}
+
+/// A fully-materialized query result in Oracle wire encoding. Useful for
+/// backends that do not stream.
+#[derive(Debug)]
+pub struct QueryResult {
+    pub columns: Vec<ColumnMeta>,
+    pub rows: Vec<Vec<Option<Vec<u8>>>>,
+}
+
+/// How much column-describe fidelity the connected client's TTC describe parser
+/// tolerates. The strict thin drivers accept more than the historical baseline.
+#[derive(Debug, Clone, Copy)]
+pub struct DescribeCaps {
+    /// Report a declared `NUMBER(p, s)`'s real precision/scale instead of the
+    /// `(38, 0)` fallback. Enabled for thin/jdbc/ODP.NET; ODP.NET receives
+    /// scale as a compact `sb1` on the jdbc describe path.
+    pub report_number_scale: bool,
+    /// Promote a `BINARY_FLOAT` / `BINARY_DOUBLE` column to the native Oracle
+    /// type (100 / 101). Only python-oracledb thin decodes those from the wire
+    /// correctly today.
+    pub native_binary_floats: bool,
+    /// Emit `INTERVAL YEAR TO MONTH` / `DAY TO SECOND` columns as the native
+    /// Oracle types (182 / 183). python-oracledb thin decodes them; the others
+    /// get an Oracle-style text rendering instead.
+    pub native_intervals: bool,
+    /// Describe backend timestamp columns as the native Oracle `TIMESTAMP`
+    /// (180) / `TIMESTAMP WITH TIME ZONE` (181) types.
+    pub native_timestamps: bool,
+    /// The connected client is the OCI thick driver. Its `TIMESTAMP WITH TIME
+    /// ZONE` describe/value decoder differs from the thin drivers': it wants a
+    /// `buffer_size` of 1 in the describe and the `0x40` "explicit UTC offset"
+    /// bit in the value's tz byte. The thin path (oracle-rs / ojdbc thin /
+    /// ODP.NET) wants the classic 13-byte form, so the two cannot share one
+    /// encoding.
+    pub oci: bool,
+    /// When true, emit TIMESTAMP describe with scale 0. ODP.NET desyncs on a
+    /// non-zero TIMESTAMP scale the same way it does on NUMBER scale.
+    pub timestamp_scale_zero: bool,
+    pub datetime_as_date: bool,
+}
+
+impl DescribeCaps {
+    /// The historical baseline: everything as `NUMBER(38, 0)` / text.
+    pub const LENIENT: Self = Self {
+        report_number_scale: false,
+        native_binary_floats: false,
+        native_intervals: false,
+        native_timestamps: false,
+        oci: false,
+        timestamp_scale_zero: false,
+        datetime_as_date: false,
+    };
+
+    /// Pick the describe-fidelity level from negotiated wire capabilities.
+    /// `oac_strict` marks the clients whose column-describe parser needs an
+    /// exact column descriptor (the newer describe path); it is independent of
+    /// the OCI dialect.
+    ///
+    /// ojdbc / ODP.NET receive real `NUMBER(p,s)` and native `TIMESTAMP`
+    /// describe (type 180), not the historical `(38,0)` / `DATE` fallback.
+    pub fn for_client(
+        response_completion: bool,
+        newer_describe_framing: bool,
+        oci_dialect: bool,
+        na_without_version_list: bool,
+    ) -> Self {
+        let thin_strict = response_completion && !newer_describe_framing;
+        let _ = na_without_version_list; // scale compactness is a wire concern
+        Self {
+            // ojdbc and ODP.NET both need compact sb1 scale on the jdbc
+            // describe path. Both get real NUMBER(p,s) / TIMESTAMP scale.
+            report_number_scale: true,
+            native_binary_floats: thin_strict,
+            native_intervals: thin_strict,
+            native_timestamps: true,
+            oci: oci_dialect,
+            timestamp_scale_zero: false,
+            datetime_as_date: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod describe_caps_tests {
+    use super::DescribeCaps;
+
+    #[test]
+    fn jdbc_describe_number_scale_and_timestamp() {
+        // ojdbc: newer describe, non-empty version list.
+        let caps = DescribeCaps::for_client(true, true, false, false);
+        assert!(caps.report_number_scale);
+        assert!(caps.native_timestamps);
+        assert!(!caps.datetime_as_date);
+    }
+
+    #[test]
+    fn odpnet_reports_real_number_and_timestamp_scale() {
+        // na_without_version_list=true → compact sb1 scale on the wire, but
+        // ColumnMeta still carries the real (p,s) / TIMESTAMP scale.
+        let caps = DescribeCaps::for_client(true, true, false, true);
+        assert!(caps.report_number_scale);
+        assert!(caps.native_timestamps);
+        assert!(!caps.timestamp_scale_zero);
+        assert!(!caps.datetime_as_date);
+    }
+
+    #[test]
+    fn python_thin_describe_keeps_full_fidelity() {
+        let caps = DescribeCaps::for_client(true, false, false, false);
+        assert!(caps.report_number_scale);
+        assert!(caps.native_timestamps);
+        assert!(caps.native_binary_floats);
+        assert!(!caps.datetime_as_date);
+    }
+}
