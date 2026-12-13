@@ -69,6 +69,7 @@ pub mod auth;
 pub mod backend;
 pub mod bind;
 pub mod buffer;
+pub mod contract;
 pub mod credentials;
 pub mod encode;
 pub mod error;

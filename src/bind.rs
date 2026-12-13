@@ -33,6 +33,9 @@ pub struct Occurrence {
     pub ordinal: usize,
     /// The logical slot this occurrence resolves to.
     pub slot: usize,
+    /// Direction of the slot this occurrence feeds. Discovery defaults to
+    /// `In`; the execute-frame decoder upgrades output-capable slots.
+    pub direction: Direction,
 }
 
 /// Oracle alternative quoting `q'[ ... ]'` — returns the closing delimiter
@@ -185,6 +188,7 @@ pub fn discover_occurrences(sql: &str) -> Vec<Occurrence> {
                 label: sql[start..end].to_string(),
                 ordinal: occurrences.len(),
                 slot: 0,
+                direction: Direction::In,
             });
             i = end;
             continue;
@@ -218,9 +222,20 @@ impl BindLayout {
     ///   fits the supplied count — otherwise they are labels, bound in order
     ///   of first appearance (ojdbc metadata SQL sends `:2` / `:4` with two
     ///   values).
+    ///
+    /// Scan once, resolve once — the one-shot convenience.
     pub fn resolve(sql: &str, value_count: usize) -> Result<Self> {
+        Self::resolve_occurrences(discover_occurrences(sql), value_count)
+    }
+
+    /// Resolve already-discovered occurrences to logical slots for one input
+    /// shape. Statement metadata is scanned once and reused on reexecute;
+    /// only this (cheap) resolution reruns when the value count changes.
+    pub fn resolve_occurrences(
+        mut occurrences: Vec<Occurrence>,
+        value_count: usize,
+    ) -> Result<Self> {
         use std::collections::HashMap;
-        let mut occurrences = discover_occurrences(sql);
         let mut numeric_labels: Vec<usize> = Vec::new();
         for occ in &occurrences {
             if occ.label.bytes().all(|b| b.is_ascii_digit())
@@ -502,32 +517,6 @@ mod legacy_equivalence {
     fn values(n: usize) -> Vec<BindValue> {
         (0..n)
             .map(|i| BindValue::Number((i + 1).to_string()))
-            .collect()
-    }
-
-    /// Reproduce what the slot resolution implies: the value at each slot,
-    /// in slot order.
-    fn resolved_order(sql: &str, count: usize) -> Vec<BindValue> {
-        let layout = BindLayout::resolve(sql, count).unwrap();
-        let vals = values(count);
-        let mut by_slot: Vec<Option<BindValue>> = vec![None; layout.slots.max(count)];
-        for occ in &layout.occurrences {
-            if by_slot[occ.slot].is_none() {
-                by_slot[occ.slot] = Some(vals[occ.slot].clone());
-            }
-        }
-        // Legacy indexes VALUES by the resolved index: the value vector at
-        // position i is what slot i binds. Reconstruct in index order over
-        // the input count, since indexes resolve directly into `binds`.
-        (0..count)
-            .map(|i| {
-                // Which occurrences resolve to index i?
-                if layout.occurrences.iter().any(|o| o.slot == i) {
-                    vals[i].clone()
-                } else {
-                    vals[i].clone() // unreferenced slots still pass through
-                }
-            })
             .collect()
     }
 
