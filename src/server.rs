@@ -225,6 +225,10 @@ pub struct ServerConfig {
     /// delivered whole, since row boundaries are the only valid segmentation
     /// points. Rows not pulled stay in the cursor for the next fetch.
     pub max_pending_output_bytes: usize,
+    /// Optional lifecycle event sink. Hooks are invoked inline on the
+    /// connection task and must be non-blocking — see
+    /// [`EventSink`](crate::events::EventSink). `None`: no events.
+    pub event_sink: Option<std::sync::Arc<dyn crate::events::EventSink>>,
 }
 
 /// The Oracle release the server impersonates on the wire.
@@ -290,6 +294,7 @@ impl Default for ServerConfig {
             max_cached_statements: 128,
             handshake_timeout: Duration::from_secs(30),
             max_pending_output_bytes: 4 * 1024 * 1024,
+            event_sink: None,
         }
     }
 }
@@ -303,6 +308,52 @@ type TlsAcceptor = NoTlsAcceptor;
 #[cfg(not(feature = "tcps"))]
 #[derive(Clone)]
 struct NoTlsAcceptor;
+
+/// Per-connection event emission state: the configured sink, the server
+/// session id, and the statement sequence of the in-flight dispatch (error
+/// events read it for statement correlation). Emission is synchronous and
+/// must stay non-blocking — see [`crate::events::EventSink`].
+struct HookState {
+    sink: Option<std::sync::Arc<dyn crate::events::EventSink>>,
+    connection_id: u64,
+    /// Statement sequence of the in-flight dispatch; 0 when outside one.
+    /// An atomic rather than a Cell so connection futures stay Send.
+    current_statement: AtomicU64,
+}
+
+impl HookState {
+    fn emit(&self, event: crate::events::ServerEvent) {
+        if let Some(sink) = &self.sink {
+            sink.on_event(&event);
+        }
+    }
+}
+
+/// Emits [`ServerEvent::Close`](crate::events::ServerEvent::Close) when the
+/// connection task leaves `handle_connection` on ANY path — clean logoff,
+/// error return, cancellation — so consumers can pair Accept/Close exactly.
+struct CloseEmitter<'a> {
+    hooks: &'a HookState,
+    start: std::time::Instant,
+    statements: &'a AtomicU64,
+}
+
+impl Drop for CloseEmitter<'_> {
+    fn drop(&mut self) {
+        self.hooks.emit(crate::events::ServerEvent::Close {
+            connection_id: self.hooks.connection_id,
+            elapsed: self.start.elapsed(),
+            statements: self.statements.load(Ordering::Relaxed),
+        });
+    }
+}
+
+/// Cursor registry entry: the streamed result plus the statement sequence
+/// whose execute opened it (fetch events correlate back to the statement).
+struct CursorEntry {
+    cursor: Box<dyn OracleCursor>,
+    statement_seq: u64,
+}
 
 /// The TNS/TTI wire server. Accepts Oracle client connections, runs the TNS
 /// handshake and TTC authentication against the configured credential source,
@@ -561,6 +612,12 @@ async fn supervise(args: SuperviseArgs) -> ShutdownReport {
                     warn!(session_id, %addr, %error, "could not enable TCP keepalive");
                 }
                 info!(session_id, %addr, "new connection");
+                if let Some(sink) = &config.event_sink {
+                    sink.on_event(&crate::events::ServerEvent::Accept {
+                        connection_id: session_id,
+                        peer: addr,
+                    });
+                }
                 let cancel = SessionCancel::new();
                 state
                     .sessions
@@ -782,6 +839,20 @@ async fn handle_connection(
     factory: Arc<dyn OracleBackendFactory>,
 ) -> Result<()> {
     tns.set_idle_timeout(config.idle_timeout);
+    // Lifecycle hooks exist for the whole connection — Accept/Close pairing is
+    // exact even when the client never completes login.
+    let hooks = HookState {
+        sink: config.event_sink.clone(),
+        connection_id: session_id,
+        current_statement: AtomicU64::new(0),
+    };
+    let statement_count = AtomicU64::new(0);
+    let mut next_statement_seq: u64 = 0;
+    let _close_guard = CloseEmitter {
+        hooks: &hooks,
+        start: std::time::Instant::now(),
+        statements: &statement_count,
+    };
     // W1.1: absolute pre-login budget. A slow-drip client resetting the idle
     // timeout with one byte at a time still cannot stretch authentication
     // past this deadline.
@@ -1179,6 +1250,7 @@ async fn handle_connection(
 
     // 8. Authentication succeeded: hand the verified login to the backend
     // factory, which opens whatever session backs this Oracle connection.
+    let login_username = username.clone();
     let login = LoginContext {
         username,
         password: db_password,
@@ -1206,6 +1278,10 @@ async fn handle_connection(
     // Login complete: the absolute pre-login budget no longer applies —
     // long-lived sessions are bounded by the idle timeout alone.
     tns.set_deadline(None);
+    hooks.emit(crate::events::ServerEvent::Login {
+        connection_id: session_id,
+        username: login_username,
+    });
     // Statement metadata is scanned once per distinct text and reused on
     // reexecute; the cache is bounded per W1.1.
     let mut statements: FifoCache<String, std::sync::Arc<crate::contract::Statement>> =
@@ -1214,8 +1290,7 @@ async fn handle_connection(
     // 9. Main command loop. Multiple server cursors may be live at once so a
     // JDBC/ODP.NET statement-cache re-execute can name a cursor that still
     // holds SQL (and, while fetching, a streamed result).
-    let mut cursors: std::collections::HashMap<u16, Box<dyn OracleCursor>> =
-        std::collections::HashMap::new();
+    let mut cursors: std::collections::HashMap<u16, CursorEntry> = std::collections::HashMap::new();
     // The Oracle SQL text + bind datatype list of the statement last prepared on
     // this session's cursor. `REEXECUTE` / `REEXECUTE_AND_FETCH` re-run it
     // without re-sending either, so the server has to remember them.
@@ -1254,6 +1329,7 @@ async fn handle_connection(
     // "no more rows".
     let mut closed_by_commit: std::collections::HashSet<u16> = std::collections::HashSet::new();
     loop {
+        hooks.current_statement.store(0, Ordering::Relaxed);
         if session.session_lost() {
             warn!("backend session lost with uncommitted work; closing the client connection");
             break;
@@ -1307,7 +1383,7 @@ async fn handle_connection(
                     if oci_dialect || newer_describe_framing {
                         for id in wire::piggyback_closed_cursors(&req.payload) {
                             if let Some(mut closed) = cursors.remove(&id) {
-                                closed.finish().await;
+                                closed.cursor.finish().await;
                             }
                         }
                     }
@@ -1501,6 +1577,7 @@ async fn handle_connection(
                             };
                             write_error_response(
                                 &mut tns,
+                                &hooks,
                                 oci_dialect,
                                 response_completion,
                                 newer_describe_framing,
@@ -1563,6 +1640,7 @@ async fn handle_connection(
                     if returning.is_some() && !(response_completion && !newer_describe_framing) {
                         write_error_response(
                             &mut tns,
+                            &hooks,
                             oci_dialect,
                             response_completion,
                             newer_describe_framing,
@@ -1577,6 +1655,7 @@ async fn handle_connection(
                     if let Some((ora, detail)) = crate::ttc::reject_unsupported_sql(&execute.sql) {
                         write_error_response(
                             &mut tns,
+                            &hooks,
                             oci_dialect,
                             response_completion,
                             newer_describe_framing,
@@ -1633,8 +1712,44 @@ async fn handle_connection(
                         cancel,
                         auto_commit: autocommit,
                     };
+                    next_statement_seq += 1;
+                    let statement_seq = next_statement_seq;
+                    statement_count.store(next_statement_seq, Ordering::Relaxed);
+                    hooks
+                        .current_statement
+                        .store(statement_seq, Ordering::Relaxed);
+                    let execute_start = std::time::Instant::now();
                     let outcome =
-                        race_break(&mut tns, session.as_ref(), session.execute(request)).await?;
+                        race_break(&mut tns, session.as_ref(), &hooks, session.execute(request))
+                            .await?;
+                    let execute_elapsed = execute_start.elapsed();
+                    match &outcome {
+                        Ok(crate::contract::Reply::Affected(n)) => {
+                            hooks.emit(crate::events::ServerEvent::Execute {
+                                connection_id: session_id,
+                                statement_id: statement_seq,
+                                elapsed: execute_elapsed,
+                                rows_affected: Some(*n),
+                            });
+                        }
+                        Ok(crate::contract::Reply::Returning { affected, .. }) => {
+                            hooks.emit(crate::events::ServerEvent::Execute {
+                                connection_id: session_id,
+                                statement_id: statement_seq,
+                                elapsed: execute_elapsed,
+                                rows_affected: Some(*affected),
+                            });
+                        }
+                        Ok(crate::contract::Reply::Rows(_)) => {
+                            hooks.emit(crate::events::ServerEvent::Execute {
+                                connection_id: session_id,
+                                statement_id: statement_seq,
+                                elapsed: execute_elapsed,
+                                rows_affected: None,
+                            });
+                        }
+                        Err(_) => {}
+                    }
                     match outcome {
                         Ok(crate::contract::Reply::Rows(mut cur)) => {
                             // Replace this cursor id only; other open cursors
@@ -1643,7 +1758,7 @@ async fn handle_connection(
                             // indistinguishable from raising it before open,
                             // since no row has been pulled yet.
                             if let Some(mut old) = cursors.remove(&cursor_id) {
-                                old.finish().await;
+                                old.cursor.finish().await;
                             }
                             if cursors.len() >= config.max_cursors_per_session {
                                 cur.finish().await;
@@ -1654,6 +1769,7 @@ async fn handle_connection(
                                 );
                                 write_error_response(
                                     &mut tns,
+                                    &hooks,
                                     oci_dialect,
                                     response_completion,
                                     newer_describe_framing,
@@ -1683,6 +1799,7 @@ async fn handle_connection(
                             match race_break(
                                 &mut tns,
                                 session.as_ref(),
+                                &hooks,
                                 pull_batch_capped(
                                     cur.as_mut(),
                                     batch,
@@ -1706,6 +1823,7 @@ async fn handle_connection(
                                         let (code, message, error_pos) = oracle_error_for_pos(&e);
                                         write_error_response(
                                             &mut tns,
+                                            &hooks,
                                             oci_dialect,
                                             response_completion,
                                             newer_describe_framing,
@@ -1741,8 +1859,20 @@ async fn handle_connection(
                                         )
                                     };
                                     tns.write_packet(PacketType::Data, &response).await?;
+                                    hooks.emit(crate::events::ServerEvent::FirstBatch {
+                                        connection_id: session_id,
+                                        statement_id: statement_seq,
+                                        rows: rows.len(),
+                                        elapsed: execute_start.elapsed(),
+                                    });
                                     if more {
-                                        cursors.insert(cursor_id, cur);
+                                        cursors.insert(
+                                            cursor_id,
+                                            CursorEntry {
+                                                cursor: cur,
+                                                statement_seq,
+                                            },
+                                        );
                                     } else {
                                         cur.finish().await;
                                     }
@@ -1752,6 +1882,7 @@ async fn handle_connection(
                                     let (code, message, error_pos) = oracle_error_for_pos(&e);
                                     write_error_response(
                                         &mut tns,
+                                        &hooks,
                                         oci_dialect,
                                         response_completion,
                                         newer_describe_framing,
@@ -1809,6 +1940,7 @@ async fn handle_connection(
                             let (code, message, error_pos) = oracle_error_for_pos(&e);
                             write_error_response(
                                 &mut tns,
+                                &hooks,
                                 oci_dialect,
                                 response_completion,
                                 newer_describe_framing,
@@ -1834,10 +1966,13 @@ async fn handle_connection(
                         (req_rows.clamp(1, 50_000)) as usize
                     };
                     match cursors.get_mut(&fetch_cid) {
-                        Some(cur) => {
+                        Some(entry) => {
+                            let fetch_statement = entry.statement_seq;
+                            let cur = &mut entry.cursor;
                             match race_break(
                                 &mut tns,
                                 session.as_ref(),
+                                &hooks,
                                 pull_batch_capped(
                                     cur.as_mut(),
                                     batch,
@@ -1848,6 +1983,9 @@ async fn handle_connection(
                             {
                                 Ok(rows) => {
                                     let more = !cur.is_exhausted();
+                                    hooks
+                                        .current_statement
+                                        .store(fetch_statement, Ordering::Relaxed);
                                     oci_rows_sent = oci_rows_sent.saturating_add(rows.len() as u64);
                                     let response = if oci_dialect {
                                         wire::build_fetch_response_oci(
@@ -1871,17 +2009,23 @@ async fn handle_connection(
                                         )
                                     };
                                     tns.write_packet(PacketType::Data, &response).await?;
+                                    hooks.emit(crate::events::ServerEvent::Fetch {
+                                        connection_id: session_id,
+                                        statement_id: fetch_statement,
+                                        rows: rows.len(),
+                                    });
                                     if !more && let Some(mut done) = cursors.remove(&fetch_cid) {
-                                        done.finish().await;
+                                        done.cursor.finish().await;
                                     }
                                 }
                                 Err(e) => {
                                     if let Some(mut done) = cursors.remove(&fetch_cid) {
-                                        done.finish().await;
+                                        done.cursor.finish().await;
                                     }
                                     let (code, message, error_pos) = oracle_error_for_pos(&e);
                                     write_error_response(
                                         &mut tns,
+                                        &hooks,
                                         oci_dialect,
                                         response_completion,
                                         newer_describe_framing,
@@ -1897,6 +2041,7 @@ async fn handle_connection(
                         None if closed_by_commit.remove(&fetch_cid) => {
                             write_error_response(
                                 &mut tns,
+                                &hooks,
                                 oci_dialect,
                                 response_completion,
                                 newer_describe_framing,
@@ -1932,7 +2077,7 @@ async fn handle_connection(
                     // for the end-of-call reply before closing the socket;
                     // dropping it straight away surfaces as ORA-03113 client-side.
                     for (_, mut cur) in cursors.drain() {
-                        cur.finish().await;
+                        cur.cursor.finish().await;
                     }
                     // A clean logoff commits in Oracle (an abrupt disconnect
                     // rolls back, which dropping the backend connection does).
@@ -1944,6 +2089,7 @@ async fn handle_connection(
                         let (code, message, error_pos) = oracle_error_for_pos(&e);
                         let _ = write_error_response(
                             &mut tns,
+                            &hooks,
                             oci_dialect,
                             response_completion,
                             newer_describe_framing,
@@ -1973,7 +2119,7 @@ async fn handle_connection(
                     // their own TTC function, not as an Execute.
                     if !session.cursors_survive_commit() {
                         for (id, mut cur) in cursors.drain() {
-                            cur.finish().await;
+                            cur.cursor.finish().await;
                             closed_by_commit.insert(id);
                         }
                     }
@@ -1997,6 +2143,7 @@ async fn handle_connection(
                             let (code, message, error_pos) = oracle_error_for_pos(&e);
                             write_error_response(
                                 &mut tns,
+                                &hooks,
                                 oci_dialect,
                                 response_completion,
                                 newer_describe_framing,
@@ -2041,6 +2188,7 @@ async fn handle_connection(
                             );
                             write_error_response(
                                 &mut tns,
+                                &hooks,
                                 oci_dialect,
                                 response_completion,
                                 newer_describe_framing,
@@ -2054,6 +2202,7 @@ async fn handle_connection(
                         _ => {
                             write_error_response(
                                 &mut tns,
+                                &hooks,
                                 oci_dialect,
                                 response_completion,
                                 newer_describe_framing,
@@ -2153,6 +2302,7 @@ async fn backend_connect_error(
 async fn race_break<T>(
     tns: &mut TnsStream,
     session: &dyn crate::contract::BackendSession,
+    hooks: &HookState,
     fut: impl std::future::Future<Output = T>,
 ) -> Result<T> {
     tokio::pin!(fut);
@@ -2161,7 +2311,7 @@ async fn race_break<T>(
     // the next statement dispatch observes them exactly as if they had
     // arrived after the response.
     let mut buffered: Vec<Packet> = Vec::new();
-    let result = race_break_inner(tns, session, &mut buffered, &mut fut).await;
+    let result = race_break_inner(tns, session, hooks, &mut buffered, &mut fut).await;
     for packet in buffered.into_iter().rev() {
         tns.unread_packet(packet);
     }
@@ -2171,6 +2321,7 @@ async fn race_break<T>(
 async fn race_break_inner<T>(
     tns: &mut TnsStream,
     session: &dyn crate::contract::BackendSession,
+    hooks: &HookState,
     buffered: &mut Vec<Packet>,
     fut: &mut std::pin::Pin<&mut impl std::future::Future<Output = T>>,
 ) -> Result<T> {
@@ -2181,6 +2332,9 @@ async fn race_break_inner<T>(
             pkt = tns.read_packet() => match pkt {
                 Ok(p) if p.packet_type == PacketType::Marker => {
                     warn!("client break received; cancelling backend statement");
+                    hooks.emit(crate::events::ServerEvent::Cancel {
+                        connection_id: hooks.connection_id,
+                    });
                     session.cancel().await;
                     tns.write_packet(PacketType::Marker, &[0x02, 0x00, 0x02]).await?;
                 }
@@ -2218,6 +2372,7 @@ async fn race_break_inner<T>(
 #[allow(clippy::too_many_arguments)]
 async fn write_error_response(
     tns: &mut TnsStream,
+    hooks: &HookState,
     oci_dialect: bool,
     response_completion: bool,
     newer_describe_framing: bool,
@@ -2226,6 +2381,14 @@ async fn write_error_response(
     error_pos: u16,
     req_seq: u8,
 ) -> Result<()> {
+    hooks.emit(crate::events::ServerEvent::Error {
+        connection_id: hooks.connection_id,
+        statement_id: match hooks.current_statement.load(Ordering::Relaxed) {
+            0 => None,
+            seq => Some(seq),
+        },
+        oracle_code: code,
+    });
     if oci_dialect {
         if code == 1013 {
             // Best-effort attention handshake for a server-initiated cancel,

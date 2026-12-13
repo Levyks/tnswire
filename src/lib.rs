@@ -94,6 +94,7 @@ pub mod contract;
 pub mod credentials;
 pub mod encode;
 pub mod error;
+pub mod events;
 pub mod profile;
 pub mod server;
 #[cfg(feature = "tcps")]

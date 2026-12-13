@@ -559,3 +559,128 @@ fn debug_output_redacts_secrets() {
     assert!(!rendered.contains("tigerpw"), "{rendered}");
     assert!(rendered.contains("scott"), "{rendered}");
 }
+
+/// W2 event hooks: a recording sink observes the full lifecycle — accept,
+/// login, typed execute with timings, first batch, fetch and close — in
+/// order, correlated by connection and statement ids, and never blocking
+/// request progress.
+#[tokio::test]
+async fn event_hooks_observe_the_session_lifecycle() {
+    use tnswire::events::{EventSink, ServerEvent};
+
+    struct RecordingSink(Mutex<Vec<ServerEvent>>);
+    impl EventSink for RecordingSink {
+        fn on_event(&self, event: &ServerEvent) {
+            self.0.lock().unwrap().push(event.clone());
+        }
+    }
+
+    let events = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let logins = Arc::new(Mutex::new(Vec::new()));
+    let mut creds = Credentials::default();
+    creds.insert("scott", "tiger");
+    let config = ServerConfig {
+        credentials: Arc::new(creds),
+        event_sink: Some(events.clone()),
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let factory = Arc::new(MockFactory {
+        seen: seen.clone(),
+        logins: logins.clone(),
+    });
+    let server = tokio::spawn(async move {
+        let handle = Server::new(config, factory)
+            .start_with_listener(listener)
+            .await
+            .unwrap();
+        std::mem::forget(handle);
+    });
+
+    wait_for_server(port).await;
+    {
+        let conn = connect(port, "scott", "tiger").await.expect("connect");
+        // One row-producing statement and one mutation.
+        let result = conn.query("SELECT 1 FROM DUAL", &[]).await.unwrap();
+        assert_eq!(result.rows.len(), 1);
+        let affected = conn
+            .execute_dml_sql("INSERT INTO t (a) VALUES (:1)", &[Value::Integer(5)])
+            .await
+            .unwrap();
+        assert_eq!(affected, 3);
+        drop(conn);
+    }
+    // Give the connection task a moment to observe the EOF and emit Close.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    drop(server);
+
+    let recorded = events.0.lock().unwrap();
+    let kinds: Vec<&'static str> = recorded
+        .iter()
+        .map(|e| match e {
+            ServerEvent::Accept { .. } => "accept",
+            ServerEvent::Login { .. } => "login",
+            ServerEvent::Execute { .. } => "execute",
+            ServerEvent::FirstBatch { .. } => "first_batch",
+            ServerEvent::Fetch { .. } => "fetch",
+            ServerEvent::Error { .. } => "error",
+            ServerEvent::Cancel { .. } => "cancel",
+            ServerEvent::Close { .. } => "close",
+        })
+        .collect();
+    // Ordering: accept first, login before the first execute, close last.
+    // (The port-probe connection contributes an extra early accept/close.)
+    assert_eq!(kinds.first(), Some(&"accept"), "events: {kinds:?}");
+    let login_pos = kinds.iter().position(|k| *k == "login").expect("login");
+    let first_exec = kinds.iter().position(|k| *k == "execute").expect("execute");
+    assert!(login_pos < first_exec, "login precedes execute: {kinds:?}");
+    assert_eq!(kinds.last(), Some(&"close"), "events: {kinds:?}");
+    // Two executes — one row-producing (None), one mutation (Some(3)).
+    let executes: Vec<_> = recorded
+        .iter()
+        .filter_map(|e| match e {
+            ServerEvent::Execute {
+                rows_affected,
+                elapsed,
+                ..
+            } => Some((*rows_affected, *elapsed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(executes.len(), 2, "events: {kinds:?}");
+    assert_eq!(executes[0].0, None, "SELECT carries no affected count");
+    assert_eq!(executes[1].0, Some(3), "INSERT affected rows");
+    // A first batch was emitted for the row-producing statement.
+    assert!(
+        kinds.contains(&"first_batch"),
+        "first batch observed: {kinds:?}"
+    );
+    // All events correlate to one connection id; the close reports 2 statements.
+    let conn_ids: std::collections::HashSet<u64> = recorded
+        .iter()
+        .map(|e| match e {
+            ServerEvent::Accept { connection_id, .. }
+            | ServerEvent::Login { connection_id, .. }
+            | ServerEvent::Execute { connection_id, .. }
+            | ServerEvent::FirstBatch { connection_id, .. }
+            | ServerEvent::Fetch { connection_id, .. }
+            | ServerEvent::Error { connection_id, .. }
+            | ServerEvent::Cancel { connection_id }
+            | ServerEvent::Close { connection_id, .. } => *connection_id,
+        })
+        .collect();
+    assert!(conn_ids.len() <= 2, "probe + client connections at most");
+    let closes: Vec<u64> = recorded
+        .iter()
+        .filter_map(|e| match e {
+            ServerEvent::Close { statements, .. } => Some(*statements),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        closes.contains(&2),
+        "the client connection's close counts both statements: {closes:?}"
+    );
+}
