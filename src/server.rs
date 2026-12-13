@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::auth::{AuthState, hex_upper};
-use crate::backend::{DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor};
+use crate::backend::{ColumnMeta, DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor};
 use crate::credentials::CredentialSource;
 use crate::error::{Error, Result};
 use crate::tns::{Packet, PacketType, SduMode, TnsStream, build_accept_response};
@@ -351,7 +351,7 @@ impl Drop for CloseEmitter<'_> {
 /// Cursor registry entry: the streamed result plus the statement sequence
 /// whose execute opened it (fetch events correlate back to the statement).
 struct CursorEntry {
-    cursor: Box<dyn OracleCursor>,
+    cursor: BufferedCursor,
     statement_seq: u64,
 }
 
@@ -791,44 +791,88 @@ impl<K: std::hash::Hash + Eq + Clone, V> FifoCache<K, V> {
     }
 }
 
-/// Pull up to `max_rows` rows from the cursor, stopping at the first row
-/// boundary where the cumulative encoded value bytes reach `max_bytes`
-/// (W1.1 pending-output budget). Rows are pulled in small chunks so at most
-/// one chunk overshoots the budget; every pulled row is encoded by the
-/// caller, and rows never pulled stay in the cursor for the next fetch —
-/// exact segmentation at valid row boundaries.
-async fn pull_batch_capped(
-    cur: &mut dyn OracleCursor,
-    max_rows: usize,
-    max_bytes: usize,
-) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
-    // Geometric ramp 1, 2, 4, … 32: the first pull is a single row, so a row
-    // larger than the whole budget is delivered whole and alone; small rows
-    // reach full-size chunks within a few pulls, so streaming backends keep
-    // their batch roundtrip economy. Overshoot beyond the budget is bounded
-    // by one chunk of whole rows — the only valid segmentation points.
-    let mut chunk = 1usize;
-    let mut rows = Vec::new();
-    let mut bytes = 0usize;
-    while rows.len() < max_rows {
-        let want = (max_rows - rows.len()).min(chunk);
-        let piece = cur.next_batch(want).await?;
-        if piece.is_empty() {
-            break;
-        }
-        chunk = (chunk * 2).min(32);
-        let piece_len = piece.len();
-        rows.extend(piece);
-        bytes += rows[rows.len() - piece_len..]
-            .iter()
-            .flat_map(|row| row.iter())
-            .map(|field| field.as_ref().map_or(1, |v| v.len() + 1))
-            .sum::<usize>();
-        if bytes >= max_bytes || piece_len < want {
-            break;
+/// Encoded-row cost used for the pending-output budget: one length byte per
+/// field plus the payload, matching the wire encoding's per-value framing.
+fn row_cost(row: &[Option<Vec<u8>>]) -> usize {
+    row.iter()
+        .map(|field| field.as_ref().map_or(1, |v| v.len() + 1))
+        .sum()
+}
+
+/// Cursor wrapper carrying explicit EOF plus the rows already pulled from the
+/// backend but not yet delivered (G wire ownership). Without it, byte-capped
+/// fetches had to either overshoot the pending-output budget by up to a whole
+/// chunk or drop pulled rows; now the first excess encoded row — and anything
+/// pulled behind it — waits here for the next fetch, so delivery stops exactly
+/// at row boundaries at or below the budget and no row is ever lost or sent
+/// ahead of demand.
+struct BufferedCursor {
+    inner: Box<dyn OracleCursor>,
+    pending: std::collections::VecDeque<Vec<Option<Vec<u8>>>>,
+}
+
+impl BufferedCursor {
+    fn new(inner: Box<dyn OracleCursor>) -> Self {
+        Self {
+            inner,
+            pending: std::collections::VecDeque::new(),
         }
     }
-    Ok(rows)
+
+    fn columns(&self) -> &[ColumnMeta] {
+        self.inner.columns()
+    }
+
+    /// EOF is explicit: the cursor is done only when the backend is drained
+    /// AND every retained row has been delivered.
+    fn is_exhausted(&self) -> bool {
+        self.inner.is_exhausted() && self.pending.is_empty()
+    }
+
+    async fn finish(&mut self) {
+        self.pending.clear();
+        self.inner.finish().await;
+    }
+
+    /// Pull up to `max_rows` rows, stopping at the first row boundary where
+    /// the cumulative encoded value bytes would exceed `max_bytes` (W1.1
+    /// pending-output budget). A single row larger than the whole budget is
+    /// still delivered whole and alone — row integrity beats the soft byte
+    /// limit — but never with a second row beside it. Rows pulled past the
+    /// boundary stay in `pending` for the next fetch instead of overshooting.
+    async fn pull_capped(
+        &mut self,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
+        let mut rows: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
+        let mut bytes = 0usize;
+        // Geometric ramp 1, 2, 4, … 32 on backend pulls: small rows reach
+        // full-size chunks within a few roundtrips while huge rows are not
+        // pulled far ahead of demand. Retained rows are bounded by one chunk.
+        let mut chunk = 1usize;
+        while rows.len() < max_rows {
+            if self.pending.is_empty() {
+                if self.inner.is_exhausted() {
+                    break;
+                }
+                let want = (max_rows - rows.len()).max(1).min(chunk);
+                let piece = self.inner.next_batch(want).await?;
+                if piece.is_empty() {
+                    break;
+                }
+                chunk = (chunk * 2).min(32);
+                self.pending.extend(piece);
+            }
+            let cost = row_cost(self.pending.front().expect("pending non-empty"));
+            if rows.len() >= max_rows || (!rows.is_empty() && bytes + cost > max_bytes) {
+                break;
+            }
+            bytes += cost;
+            rows.push(self.pending.pop_front().expect("pending non-empty"));
+        }
+        Ok(rows)
+    }
 }
 
 async fn handle_connection(
@@ -1751,7 +1795,8 @@ async fn handle_connection(
                         Err(_) => {}
                     }
                     match outcome {
-                        Ok(crate::contract::Reply::Rows(mut cur)) => {
+                        Ok(crate::contract::Reply::Rows(cur)) => {
+                            let mut cur = BufferedCursor::new(cur);
                             // Replace this cursor id only; other open cursors
                             // stay live. The cursor already exists — for lazy
                             // cursors raising ORA-01000 here is
@@ -1800,8 +1845,7 @@ async fn handle_connection(
                                 &mut tns,
                                 session.as_ref(),
                                 &hooks,
-                                pull_batch_capped(
-                                    cur.as_mut(),
+                                cur.pull_capped(
                                     batch,
                                     config.max_pending_output_bytes,
                                 ),
@@ -1973,8 +2017,7 @@ async fn handle_connection(
                                 &mut tns,
                                 session.as_ref(),
                                 &hooks,
-                                pull_batch_capped(
-                                    cur.as_mut(),
+                                cur.pull_capped(
                                     batch,
                                     config.max_pending_output_bytes,
                                 ),
@@ -2747,20 +2790,23 @@ mod budget_tests {
         vec![Some(vec![b'x'; len])]
     }
 
+    fn buffered(rows: Vec<Vec<Option<Vec<u8>>>>) -> super::BufferedCursor {
+        super::BufferedCursor::new(Box::new(VecCursor {
+            rows: rows.into_iter().collect(),
+        }))
+    }
+
     /// W1.1: byte-capped pulling stops at row boundaries — every pulled row
     /// is whole, rows never pulled stay in the cursor for the next batch.
     #[tokio::test]
     async fn byte_capped_pull_segments_at_row_boundaries() {
         // 100 rows of 1KiB each; budget of 10KiB must admit roughly 10 rows,
         // never fractional rows, never the whole set.
-        let rows: std::collections::VecDeque<_> = (0..100).map(|_| row_of(1024)).collect();
-        let mut cur = VecCursor { rows };
-        let first = super::pull_batch_capped(&mut cur, 100, 10 * 1024)
-            .await
-            .unwrap();
+        let mut cur = buffered((0..100).map(|_| row_of(1024)).collect());
+        let first = cur.pull_capped(100, 10 * 1024).await.unwrap();
         assert!(
-            first.len() <= 42,
-            "10KiB budget must cap the batch near 10 rows, got {}",
+            first.len() <= 10,
+            "10KiB budget never overshoots: at most 10 rows of 1025 bytes, got {}",
             first.len()
         );
         assert!(!first.is_empty(), "at least one row always delivered");
@@ -2768,29 +2814,87 @@ mod budget_tests {
             first.iter().all(|r| r[0].as_ref().unwrap().len() == 1024),
             "rows are never truncated"
         );
-        // The rows not pulled are still in the cursor — exact conservation.
+        // The rows not delivered are still in the cursor — exact conservation.
         let mut rest = Vec::new();
         while !cur.is_exhausted() {
-            rest.extend(
-                super::pull_batch_capped(&mut cur, 100, usize::MAX)
-                    .await
-                    .unwrap(),
-            );
+            let piece = cur.pull_capped(100, usize::MAX).await.unwrap();
+            assert!(!piece.is_empty(), "non-exhausted cursor always yields");
+            rest.extend(piece);
         }
         assert_eq!(first.len() + rest.len(), 100, "no row lost or duplicated");
+    }
+
+    /// G EOF protocol: the byte budget is exact. Many narrow rows followed by
+    /// large rows — the first large row crossing the budget is retained, not
+    /// sent, and heads the next fetch.
+    #[tokio::test]
+    async fn excess_row_is_retained_not_sent() {
+        // 10 narrow rows of 100 bytes (101 with framing) then a 5KiB row.
+        let mut source: Vec<Vec<Option<Vec<u8>>>> =
+            (0..10).map(|_| row_of(100)).collect();
+        source.push(row_of(5120));
+        source.push(row_of(100));
+        let mut cur = buffered(source);
+        // Budget covering exactly the 10 narrow rows: 10 * 101 = 1010.
+        let first = cur.pull_capped(100, 1010).await.unwrap();
+        assert_eq!(first.len(), 10, "exactly the narrow rows fit");
+        assert!(
+            first.iter().all(|r| r[0].as_ref().unwrap().len() == 100),
+            "no large row sneaks into the capped batch"
+        );
+        assert!(!cur.is_exhausted(), "retained rows mean more data");
+        // Next fetch: the big row heads it, followed by the trailing narrow
+        // row under a fresh budget.
+        let second = cur.pull_capped(100, usize::MAX).await.unwrap();
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0][0].as_ref().unwrap().len(), 5120);
+        assert_eq!(second[1][0].as_ref().unwrap().len(), 100);
+        assert!(cur.is_exhausted(), "everything delivered");
+    }
+
+    /// Exact boundary: rows whose cumulative cost equals the budget are all
+    /// delivered; the following row waits for the next fetch.
+    #[tokio::test]
+    async fn exact_budget_boundary_is_inclusive() {
+        let mut cur = buffered(vec![row_of(99), row_of(99), row_of(99)]);
+        // Each row costs 100 (99 + 1 framing). Budget 200 admits exactly two.
+        let first = cur.pull_capped(100, 200).await.unwrap();
+        assert_eq!(first.len(), 2, "boundary-inclusive rows delivered");
+        assert!(!cur.is_exhausted());
+        let second = cur.pull_capped(100, 200).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(cur.is_exhausted());
     }
 
     /// A single row larger than the budget is delivered whole: row
     /// boundaries are the only valid segmentation points.
     #[tokio::test]
     async fn oversized_row_is_delivered_whole() {
-        let rows: std::collections::VecDeque<_> = vec![row_of(5 * 1024 * 1024), row_of(10)]
-            .into_iter()
-            .collect();
-        let mut cur = VecCursor { rows };
-        let batch = super::pull_batch_capped(&mut cur, 10, 1024).await.unwrap();
+        let mut cur = buffered(vec![row_of(5 * 1024 * 1024), row_of(10)]);
+        let batch = cur.pull_capped(10, 1024).await.unwrap();
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0][0].as_ref().unwrap().len(), 5 * 1024 * 1024);
+        // The oversized row also never carries a second row along with it.
+        assert!(!cur.is_exhausted());
+        let rest = cur.pull_capped(10, 1024).await.unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0][0].as_ref().unwrap().len(), 10);
+    }
+
+    /// An oversized row arriving mid-stream does not starve the fetch: the
+    /// rows before it are delivered first, then it goes whole and alone.
+    #[tokio::test]
+    async fn oversized_row_mid_stream_goes_alone() {
+        let mut cur = buffered(vec![row_of(10), row_of(4096), row_of(10)]);
+        let first = cur.pull_capped(10, 1024).await.unwrap();
+        assert_eq!(first.len(), 1, "only the narrow row fits before the giant");
+        assert_eq!(first[0][0].as_ref().unwrap().len(), 10);
+        let second = cur.pull_capped(10, 1024).await.unwrap();
+        assert_eq!(second.len(), 1, "giant row delivered alone");
+        assert_eq!(second[0][0].as_ref().unwrap().len(), 4096);
+        let third = cur.pull_capped(10, 1024).await.unwrap();
+        assert_eq!(third.len(), 1);
+        assert!(cur.is_exhausted());
     }
 
     #[test]
