@@ -223,6 +223,12 @@ pub struct ServerConfig {
     /// alone is defeated by a slow-drip client sending a byte at a time;
     /// this bounds the pre-auth phase absolutely. W1.1 budget.
     pub handshake_timeout: Duration,
+    /// Maximum bytes encoded into a single query/fetch response (W1.1).
+    /// Row pulling stops at the row boundary where the cumulative encoded
+    /// value bytes cross this budget — a row larger than the budget is still
+    /// delivered whole, since row boundaries are the only valid segmentation
+    /// points. Rows not pulled stay in the cursor for the next fetch.
+    pub max_pending_output_bytes: usize,
 }
 
 /// The Oracle release the server impersonates on the wire.
@@ -287,6 +293,7 @@ impl Default for ServerConfig {
             max_cursors_per_session: 64,
             max_cached_statements: 128,
             handshake_timeout: Duration::from_secs(30),
+            max_pending_output_bytes: 4 * 1024 * 1024,
         }
     }
 }
@@ -699,6 +706,46 @@ impl<K: std::hash::Hash + Eq + Clone, V> FifoCache<K, V> {
     fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.map.iter()
     }
+}
+
+/// Pull up to `max_rows` rows from the cursor, stopping at the first row
+/// boundary where the cumulative encoded value bytes reach `max_bytes`
+/// (W1.1 pending-output budget). Rows are pulled in small chunks so at most
+/// one chunk overshoots the budget; every pulled row is encoded by the
+/// caller, and rows never pulled stay in the cursor for the next fetch —
+/// exact segmentation at valid row boundaries.
+async fn pull_batch_capped(
+    cur: &mut dyn OracleCursor,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
+    // Geometric ramp 1, 2, 4, … 32: the first pull is a single row, so a row
+    // larger than the whole budget is delivered whole and alone; small rows
+    // reach full-size chunks within a few pulls, so streaming backends keep
+    // their batch roundtrip economy. Overshoot beyond the budget is bounded
+    // by one chunk of whole rows — the only valid segmentation points.
+    let mut chunk = 1usize;
+    let mut rows = Vec::new();
+    let mut bytes = 0usize;
+    while rows.len() < max_rows {
+        let want = (max_rows - rows.len()).min(chunk);
+        let piece = cur.next_batch(want).await?;
+        if piece.is_empty() {
+            break;
+        }
+        chunk = (chunk * 2).min(32);
+        let piece_len = piece.len();
+        rows.extend(piece);
+        bytes += rows[rows.len() - piece_len..]
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|field| field.as_ref().map_or(1, |v| v.len() + 1))
+            .sum::<usize>();
+        if bytes >= max_bytes || piece_len < want {
+            break;
+        }
+    }
+    Ok(rows)
 }
 
 async fn handle_connection(
@@ -1865,8 +1912,16 @@ async fn handle_connection(
                         .await?;
                         match opened {
                             Ok(mut cur) => {
-                                match race_break(&mut tns, backend.as_ref(), cur.next_batch(batch))
-                                    .await?
+                                match race_break(
+                                    &mut tns,
+                                    backend.as_ref(),
+                                    pull_batch_capped(
+                                        cur.as_mut(),
+                                        batch,
+                                        config.max_pending_output_bytes,
+                                    ),
+                                )
+                                .await?
                                 {
                                     Ok(rows) => {
                                         let more = !cur.is_exhausted();
@@ -2026,8 +2081,16 @@ async fn handle_connection(
                     };
                     match cursors.get_mut(&fetch_cid) {
                         Some(cur) => {
-                            match race_break(&mut tns, backend.as_ref(), cur.next_batch(batch))
-                                .await?
+                            match race_break(
+                                &mut tns,
+                                backend.as_ref(),
+                                pull_batch_capped(
+                                    cur.as_mut(),
+                                    batch,
+                                    config.max_pending_output_bytes,
+                                ),
+                            )
+                            .await?
                             {
                                 Ok(rows) => {
                                     let more = !cur.is_exhausted();
@@ -2711,6 +2774,82 @@ mod tests {
 #[cfg(test)]
 mod budget_tests {
     use super::FifoCache;
+    #[allow(unused_imports)]
+    use crate::backend::OracleCursor as _;
+
+    struct VecCursor {
+        rows: std::collections::VecDeque<Vec<Option<Vec<u8>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::backend::OracleCursor for VecCursor {
+        fn columns(&self) -> &[crate::backend::ColumnMeta] {
+            &[]
+        }
+        async fn next_batch(&mut self, n: usize) -> crate::Result<Vec<Vec<Option<Vec<u8>>>>> {
+            let mut out = Vec::new();
+            while out.len() < n
+                && let Some(row) = self.rows.pop_front()
+            {
+                out.push(row);
+            }
+            Ok(out)
+        }
+        fn is_exhausted(&self) -> bool {
+            self.rows.is_empty()
+        }
+        async fn finish(&mut self) {}
+    }
+
+    fn row_of(len: usize) -> Vec<Option<Vec<u8>>> {
+        vec![Some(vec![b'x'; len])]
+    }
+
+    /// W1.1: byte-capped pulling stops at row boundaries — every pulled row
+    /// is whole, rows never pulled stay in the cursor for the next batch.
+    #[tokio::test]
+    async fn byte_capped_pull_segments_at_row_boundaries() {
+        // 100 rows of 1KiB each; budget of 10KiB must admit roughly 10 rows,
+        // never fractional rows, never the whole set.
+        let rows: std::collections::VecDeque<_> = (0..100).map(|_| row_of(1024)).collect();
+        let mut cur = VecCursor { rows };
+        let first = super::pull_batch_capped(&mut cur, 100, 10 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            first.len() <= 42,
+            "10KiB budget must cap the batch near 10 rows, got {}",
+            first.len()
+        );
+        assert!(!first.is_empty(), "at least one row always delivered");
+        assert!(
+            first.iter().all(|r| r[0].as_ref().unwrap().len() == 1024),
+            "rows are never truncated"
+        );
+        // The rows not pulled are still in the cursor — exact conservation.
+        let mut rest = Vec::new();
+        while !cur.is_exhausted() {
+            rest.extend(
+                super::pull_batch_capped(&mut cur, 100, usize::MAX)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(first.len() + rest.len(), 100, "no row lost or duplicated");
+    }
+
+    /// A single row larger than the budget is delivered whole: row
+    /// boundaries are the only valid segmentation points.
+    #[tokio::test]
+    async fn oversized_row_is_delivered_whole() {
+        let rows: std::collections::VecDeque<_> = vec![row_of(5 * 1024 * 1024), row_of(10)]
+            .into_iter()
+            .collect();
+        let mut cur = VecCursor { rows };
+        let batch = super::pull_batch_capped(&mut cur, 10, 1024).await.unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0][0].as_ref().unwrap().len(), 5 * 1024 * 1024);
+    }
 
     #[test]
     fn fifo_cache_evicts_oldest_insertion_at_cap() {
