@@ -47,25 +47,37 @@ thin, ojdbc thin (8/11), ODP.NET managed, and the Rust
 
 ## Usage
 
-Implement two traits and serve:
+Implement the typed session contract and serve:
 
 ```rust
 use std::sync::Arc;
-use tnswire::backend::{LoginContext, OracleBackend, OracleBackendFactory};
+use tnswire::backend::{LoginContext, OracleBackendFactory};
+use tnswire::contract::{BackendSession, Reply, Request};
 use tnswire::credentials::Credentials;
+use tnswire::error::Result;
 use tnswire::server::{OracleVersion, Server, ServerConfig};
 
-# struct MyFactory;
+# struct MySession;
 # #[async_trait::async_trait]
+# impl BackendSession for MySession {
+#     async fn execute(&self, _request: Request<'_>) -> Result<Reply> {
+#         Ok(Reply::Affected(0))
+#     }
+#     async fn commit(&self) -> Result<()> { Ok(()) }
+#     async fn rollback(&self) -> Result<()> { Ok(()) }
+#     async fn cancel(&self) {}
+# }
+# struct MyFactory;
+#[async_trait::async_trait]
 impl OracleBackendFactory for MyFactory {
-    async fn open_session(
+    async fn open_typed_session(
         &self,
         login: LoginContext,
-    ) -> tnswire::error::Result<Arc<dyn OracleBackend>> {
+    ) -> Result<Arc<dyn BackendSession>> {
         // `login` carries the verified username + cleartext password, the
         // peer address, the impersonated Oracle version and the negotiated
         // client capability profile. Open your backend connection here.
-        todo!()
+        Ok(Arc::new(MySession))
     }
 }
 
@@ -81,17 +93,31 @@ Server::new(config, Arc::new(MyFactory)).run().await?;
 ```
 
 See [`examples/mock_server.rs`](examples/mock_server.rs) for a complete
-in-memory backend (`cargo run --example mock_server`, then connect with any
-Oracle client as `scott/tiger`).
+in-memory typed backend (`cargo run --example mock_server`, then connect
+with any Oracle client as `scott/tiger`).
 
-### The backend contract
+### The typed backend contract
 
-- **`OracleBackendFactory::open_session(LoginContext)`** is invoked once per
-  connection, *after* the client's password proof has been verified.
-- **`OracleBackend`** is the session: `open_cursor` for queries,
-  `execute_simple` / `execute_ddl` / `execute_batch` for DML,
-  `execute_returning`, `commit`/`rollback`, `cancel`, plus optional hooks
-  (`session_statement`, `cursors_survive_commit`, `session_lost`).
+- **`OracleBackendFactory::open_typed_session(LoginContext)`** is invoked
+  once per connection, *after* the client's password proof has been
+  verified.
+- **`BackendSession`** is the session. One method — `execute(Request)` —
+  receives the original Oracle SQL as a pre-scanned `Statement` (bind
+  occurrences carry byte ranges, labels and logical slots) plus typed
+  `Input` (one bind row or an array batch), and answers **exactly one**
+  typed `Reply`: `Rows` (a cursor), `Affected(n)` or `Returning`. The
+  execution kind is the backend's own decision — the wire layer never
+  dispatches on statement text. `commit`/`rollback`/`cancel` plus the
+  optional `describe_only` complete the surface.
+- **Binds**: input values are indexed by logical slot; repeated named
+  references share one slot, numeric labels are positions when in range
+  and appearance-ordered labels otherwise — Oracle's exact contract,
+  resolved once per input shape. Rendering placeholders for your backend
+  is one `layout.render_with` pass over the original text; no rescanning,
+  ever.
+- **Autocommit**: the execute request carries the client's commit flag;
+  the backend commits exactly once inside its critical path. (For cursors
+  the wire sequences the commit with cursor state itself.)
 - **`OracleCursor`** yields rows in batches. **Values cross the boundary
   already encoded in Oracle's TTC byte representation** — `Some(bytes)` per
   column, `None` for NULL. Use the encoders:
@@ -103,18 +129,28 @@ Oracle client as `scott/tiger`).
   - FLOAT/DOUBLE: `encode::encode_binary_float`, `encode::encode_binary_double`
   - VARCHAR/RAW: the plain UTF-8 / binary bytes.
 - Column metadata is `wire::ColumnMeta`; how much fidelity the client
-  tolerates is digested into `DescribeCaps`, passed to `open_cursor`.
+  tolerates is digested into `DescribeCaps` on each request.
 - **Errors**: return `Error::Ora { code, message, position }` when you know
   the exact Oracle identity (`Error::ora(code, msg)`). Alternatively return
-  `Error::backend("SQLSTATE: message")` and the session loop maps the SQLSTATE
-  heuristically (the table covers the PostgreSQL and MariaDB families).
-- **Bind placeholders**: `OracleBackend::bind_style()` chooses how the wire
-  loop rewrites Oracle `:name`/`:1` placeholders before handing you the SQL:
-  `BindStyle::PassThrough` (default — untouched, values collected in order of
-  appearance), `BindStyle::Postgres` (`$n` with casts) or
-  `BindStyle::MariaDb` (`?` positional). Any remaining SQL translation is the
-  implementor's responsibility, either in `translate` or inside the execute
-  methods.
+  `Error::backend("SQLSTATE: message")` and the session loop maps the
+  SQLSTATE heuristically (the table covers the PostgreSQL and MariaDB
+  families).
+- **SQL translation is the backend's job.** The crate contains none: your
+  `execute` receives Oracle SQL and decides what to do with it.
+
+### Resource lifecycle
+
+- One session per authenticated connection; sessions are independent in
+  every regard (no process-global state).
+- Cursors are pulled in client-driven batches sized by the wire's output
+  budget; `finish` is idempotent and runs at EOF, cursor replacement,
+  error, cancellation, commit (unless `cursors_survive_commit`) and
+  session loss.
+- A client break cancels the in-flight statement cooperatively through
+  `cancel` — implement it so it never needs a lock `execute` holds.
+- `Server::start` returns a handle: `shutdown(grace)` stops accepting,
+  cancels or drains every session to completion and accounts for each
+  one; no query can succeed after it returns.
 
 ### Credentials
 

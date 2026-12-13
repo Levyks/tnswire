@@ -8,9 +8,7 @@ use tokio::net::TcpListener;
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::auth::{AuthState, hex_upper};
-use crate::backend::{
-    DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor,
-};
+use crate::backend::{DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor};
 use crate::credentials::CredentialSource;
 use crate::error::{Error, Result};
 use crate::tns::{Packet, PacketType, SduMode, TnsStream, build_accept_response};

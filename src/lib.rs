@@ -22,8 +22,8 @@
 //!   per-client dialect chosen from negotiated capabilities
 //!   ([`profile::WireProfile`]).
 //! - [`backend`] — the driver-neutral contract: implement
-//!   [`backend::OracleBackend`] / [`backend::OracleBackend`] and friends, plug
-//!   them into the server. Row values cross the boundary already encoded in
+//!   [`contract::BackendSession`] and plug it into the server through
+//!   [`backend::OracleBackendFactory`]. Row values cross the boundary already encoded in
 //!   Oracle's TTC byte representation.
 //! - [`encode`] — Oracle wire value encoders a backend needs: DATE, TIMESTAMP,
 //!   TIMESTAMP WITH TIME ZONE (thin and OCI forms), INTERVAL, BINARY_FLOAT /
@@ -42,16 +42,37 @@
 //!
 //! ```no_run
 //! use std::sync::Arc;
-//! use tnswire::backend::{LoginContext, OracleBackend, OracleBackendFactory};
+//! use tnswire::backend::{LoginContext, OracleBackendFactory};
+//! use tnswire::contract::{BackendSession, Reply, Request};
 //! use tnswire::credentials::Credentials;
+//! use tnswire::error::Result;
 //! use tnswire::server::{OracleVersion, Server, ServerConfig};
 //!
+//! // One typed session per authenticated connection. Execution kinds are
+//! // the backend's own typed decision — the wire never dispatches on
+//! // statement text.
+//! struct MySession;
+//!
+//! #[async_trait::async_trait]
+//! impl BackendSession for MySession {
+//!     async fn execute(&self, _request: Request<'_>) -> Result<Reply> {
+//!         Ok(Reply::Affected(0))
+//!     }
+//!     async fn commit(&self) -> Result<()> { Ok(()) }
+//!     async fn rollback(&self) -> Result<()> { Ok(()) }
+//!     async fn cancel(&self) {}
+//! }
+//!
 //! # struct MyFactory;
-//! # #[async_trait::async_trait]
-//! # impl OracleBackendFactory for MyFactory {
-//! #     async fn open_session(&self, login: LoginContext)
-//! #         -> tnswire::error::Result<Arc<dyn OracleBackend>> { todo!() }
-//! # }
+//! #[async_trait::async_trait]
+//! impl OracleBackendFactory for MyFactory {
+//!     async fn open_typed_session(&self, login: LoginContext)
+//!         -> Result<Arc<dyn BackendSession>>
+//!     {
+//!         # let _ = login;
+//!         Ok(Arc::new(MySession))
+//!     }
+//! }
 //! # async fn run() -> tnswire::error::Result<()> {
 //! let mut creds = Credentials::default();
 //! creds.insert("scott", "tiger");
