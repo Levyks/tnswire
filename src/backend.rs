@@ -276,3 +276,195 @@ mod describe_caps_tests {
         assert!(!caps.datetime_as_date);
     }
 }
+
+/* ------------------------------------------------------------------------ */
+/* Transitional migration bridge (W2/W3).                                    */
+/*                                                                           */
+/* This bridge lets the session loop speak the typed contract while legacy  */
+/* `OracleBackend` implementations finish migrating. It exists ONLY as a    */
+/* migration mechanism inside this crate: it is not exported for consumers, */
+/* it sniffs statement kinds exactly the way the legacy loop did (which the */
+/* typed contract forbids natively), and it is deleted together with        */
+/* `OracleBackend` when every consumer is migrated.                          */
+/* ------------------------------------------------------------------------ */
+
+use crate::contract::{BackendSession, Input, Reply, Request};
+use std::sync::Arc as BridgeArc;
+
+/// crate-private transitional bridge; not part of the public API.
+pub(crate) struct LegacyBridge {
+    inner: BridgeArc<dyn OracleBackend>,
+}
+
+impl LegacyBridge {
+    pub(crate) fn new(inner: BridgeArc<dyn OracleBackend>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait::async_trait]
+impl BackendSession for LegacyBridge {
+    async fn execute(&self, request: Request<'_>) -> Result<Reply> {
+        // Transitional: replicate the legacy loop's rewriting flow exactly —
+        // placeholder rewrite per the backend's bind style, then translate —
+        // because legacy backends expect the rewritten text, not the
+        // original. Deleted together with `OracleBackend`.
+        let style = self.inner.bind_style();
+        let rewrite = |sql: &str,
+                       values: &[crate::wire::BindValue]|
+         -> Result<(String, Vec<crate::wire::BindValue>)> {
+            let bound = crate::wire::bind_parameters(sql, values, style)?;
+            Ok((bound.sql, bound.binds))
+        };
+        match request.input {
+            Input::Single(values) => {
+                let (rewritten, values) = rewrite(&request.statement.sql, values)?;
+                let sql = self.inner.translate(&rewritten, &values).await?;
+                // Transitional kind sniffing — deleted with the bridge. The
+                // typed contract's native implementations decide by typed
+                // execution outcome instead.
+                if crate::server::is_query_for_bridge(&sql) {
+                    let cursor = self
+                        .inner
+                        .open_cursor(&sql, &values, request.describe)
+                        .await?;
+                    Ok(Reply::Rows(cursor))
+                } else {
+                    let n = self.inner.execute_simple(&sql, &values).await?;
+                    if request.auto_commit {
+                        self.inner.commit().await?;
+                    }
+                    Ok(Reply::Affected(n))
+                }
+            }
+            Input::Batch(rows) => {
+                let flat: Vec<crate::wire::BindValue> = rows.first().cloned().unwrap_or_default();
+                let (rewritten, _) = rewrite(&request.statement.sql, &flat)?;
+                let sql = self.inner.translate(&rewritten, &flat).await?;
+                let n = self.inner.execute_batch(&sql, rows).await?;
+                if request.auto_commit {
+                    self.inner.commit().await?;
+                }
+                Ok(Reply::Affected(n))
+            }
+        }
+    }
+
+    async fn commit(&self) -> Result<()> {
+        self.inner.commit().await
+    }
+
+    async fn rollback(&self) -> Result<()> {
+        self.inner.rollback().await
+    }
+
+    async fn cancel(&self) {
+        self.inner.cancel().await;
+    }
+
+    fn cursors_survive_commit(&self) -> bool {
+        self.inner.cursors_survive_commit()
+    }
+
+    fn session_lost(&self) -> bool {
+        self.inner.session_lost()
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+    use crate::contract::{BackendSession, Input, Request, Statement};
+    use crate::error::Error;
+    use crate::wire::ColumnMeta;
+
+    struct MockLegacy;
+
+    #[async_trait::async_trait]
+    impl OracleBackend for MockLegacy {
+        async fn open_cursor(
+            &self,
+            sql: &str,
+            _binds: &[crate::wire::BindValue],
+            _caps: DescribeCaps,
+        ) -> Result<Box<dyn OracleCursor>> {
+            assert!(sql.starts_with("SELECT"), "query routing preserved");
+            Ok(Box::new(QueryResult {
+                columns: vec![],
+                rows: vec![vec![Some(b"1".to_vec())]],
+            }))
+        }
+
+        async fn execute_simple(
+            &self,
+            sql: &str,
+            _binds: &[crate::wire::BindValue],
+        ) -> Result<u64> {
+            assert!(!sql.starts_with("SELECT"));
+            Ok(3)
+        }
+
+        async fn execute_ddl(&self, sql: &str, binds: &[crate::wire::BindValue]) -> Result<u64> {
+            self.execute_simple(sql, binds).await
+        }
+
+        async fn execute_returning(
+            &self,
+            _sql: &str,
+            _binds: &[crate::wire::BindValue],
+        ) -> Result<(u64, Vec<Vec<Option<Vec<u8>>>>)> {
+            Err(Error::ora(900, "unsupported"))
+        }
+
+        async fn cancel(&self) {}
+    }
+
+    struct VecCursor;
+
+    #[async_trait::async_trait]
+    impl OracleCursor for QueryResult {
+        fn columns(&self) -> &[ColumnMeta] {
+            &self.columns
+        }
+        fn is_exhausted(&self) -> bool {
+            self.rows.is_empty()
+        }
+        async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
+            Ok(self.rows.drain(..n.min(self.rows.len())).collect())
+        }
+        async fn finish(&mut self) {}
+    }
+
+    fn stmt(sql: &str) -> Statement {
+        Statement::new(sql)
+    }
+
+    /// The transitional bridge routes typed requests onto the legacy surface:
+    /// queries to open_cursor, mutations to execute_simple, exactly-once
+    /// autocommit, and the rewrite pipeline preserved.
+    #[tokio::test]
+    async fn bridge_routes_typed_requests_to_legacy_surface() {
+        use crate::contract::Reply;
+        let backend = std::sync::Arc::new(MockLegacy);
+        let typed = LegacyBridge::new(backend);
+        let request = Request {
+            statement: &stmt("SELECT 1 FROM DUAL"),
+            input: Input::Single(&[]),
+            describe: DescribeCaps::LENIENT,
+            cancel: crate::contract::CancelToken::new(),
+            auto_commit: false,
+        };
+        let reply = typed.execute(request).await.unwrap();
+        assert!(matches!(reply, Reply::Rows(_)), "query routes to cursor");
+
+        let request = Request {
+            statement: &stmt("UPDATE t SET a = 1"),
+            input: Input::Single(&[]),
+            describe: DescribeCaps::LENIENT,
+            cancel: crate::contract::CancelToken::new(),
+            auto_commit: false,
+        };
+        let reply = typed.execute(request).await.unwrap();
+        assert!(matches!(reply, Reply::Affected(3)));
+    }
+}

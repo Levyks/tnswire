@@ -2388,6 +2388,10 @@ fn log_sql_translation(oracle_sql: &str, pg_sql: &str) {
     }
 }
 
+pub(crate) fn is_query_for_bridge(sql: &str) -> bool {
+    is_query_statement(sql)
+}
+
 fn is_query_statement(sql: &str) -> bool {
     // A parenthesised leading subquery — `(SELECT ...) UNION (SELECT ...)`,
     // `(SELECT ...)` — is still a query. Strip leading `(` and whitespace before
