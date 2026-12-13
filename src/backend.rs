@@ -312,7 +312,11 @@ impl BackendSession for LegacyBridge {
         // Transitional: replicate the legacy loop's rewriting flow exactly —
         // placeholder rewrite per the backend's bind style, then translate —
         // because legacy backends expect the rewritten text, not the
-        // original. Deleted together with `OracleBackend`.
+        // original. Input values arrive slot-indexed; for every well-formed
+        // driver shape slot order IS client order (positional values are
+        // position-ordered, named values first-appearance-ordered), so the
+        // slice passes through unchanged, matching what legacy
+        // `bind_parameters` consumed. Deleted together with `OracleBackend`.
         let style = self.inner.bind_style();
         let rewrite = |sql: &str,
                        values: &[crate::wire::BindValue]|
@@ -320,6 +324,48 @@ impl BackendSession for LegacyBridge {
             let bound = crate::wire::bind_parameters(sql, values, style)?;
             Ok((bound.sql, bound.binds))
         };
+
+        // Legacy ordering: the backend's own session statements (SET clauses,
+        // transaction control) intercept BEFORE any rewriting, on the
+        // original text. In the typed end state this handling lives inside
+        // the backend's execute — which is exactly where the bridge puts it.
+        if let Input::Single(_) = request.input
+            && let Some(result) = self.inner.session_statement(&request.statement.sql).await
+        {
+            let n = result?;
+            if request.auto_commit {
+                self.inner.commit().await?;
+            }
+            return Ok(Reply::Affected(n));
+        }
+
+        // RETURNING … INTO: the backend owns clause removal in the typed end
+        // state; here the bridge strips INTO exactly as the legacy loop did
+        // and routes to execute_returning. Input values keep their client
+        // order including the trailing OUT entries — legacy passed them all
+        // and bind_parameters consumed only what the stripped text needed.
+        if let Some(ri) = crate::wire::split_returning_into(&request.statement.sql) {
+            let values: &[crate::wire::BindValue] = match request.input {
+                Input::Single(values) => values,
+                Input::Batch(_) => {
+                    return Err(crate::error::Error::ora(
+                        900,
+                        "batch RETURNING is unsupported",
+                    ));
+                }
+            };
+            let (rewritten, values) = rewrite(&ri.sql_without_into, values)?;
+            let sql = self.inner.translate(&rewritten, &values).await?;
+            let (rows, per_col) = self.inner.execute_returning(&sql, &values).await?;
+            if request.auto_commit {
+                self.inner.commit().await?;
+            }
+            return Ok(Reply::Returning {
+                affected: rows,
+                by_row: per_col,
+            });
+        }
+
         match request.input {
             Input::Single(values) => {
                 let (rewritten, values) = rewrite(&request.statement.sql, values)?;
@@ -334,7 +380,11 @@ impl BackendSession for LegacyBridge {
                         .await?;
                     Ok(Reply::Rows(cursor))
                 } else {
-                    let n = self.inner.execute_simple(&sql, &values).await?;
+                    let n = if crate::server::is_ddl_for_bridge(&sql) {
+                        self.inner.execute_ddl(&sql, &values).await?
+                    } else {
+                        self.inner.execute_simple(&sql, &values).await?
+                    };
                     if request.auto_commit {
                         self.inner.commit().await?;
                     }
@@ -342,14 +392,37 @@ impl BackendSession for LegacyBridge {
                 }
             }
             Input::Batch(rows) => {
-                let flat: Vec<crate::wire::BindValue> = rows.first().cloned().unwrap_or_default();
-                let (rewritten, _) = rewrite(&request.statement.sql, &flat)?;
-                let sql = self.inner.translate(&rewritten, &flat).await?;
-                let n = self.inner.execute_batch(&sql, rows).await?;
+                // Legacy translation template: each column's first non-NULL
+                // value across the batch, so a leading NULL does not fix the
+                // wrong placeholder type for later rows.
+                let width = rows.first().map_or(0, Vec::len);
+                let template: Vec<crate::wire::BindValue> = (0..width)
+                    .map(|c| {
+                        rows.iter()
+                            .filter_map(|r| r.get(c))
+                            .find(|v| !matches!(v, crate::wire::BindValue::Null))
+                            .cloned()
+                            .unwrap_or(crate::wire::BindValue::Null)
+                    })
+                    .collect();
+                let (rewritten, _) = rewrite(&request.statement.sql, &template)?;
+                let sql = self.inner.translate(&rewritten, &template).await?;
+                let total = if crate::server::is_ddl_for_bridge(&sql) {
+                    // DDL batches ran per row in the legacy loop, stopping at
+                    // the first failure with prior rows applied.
+                    let mut total = 0u64;
+                    for row in rows {
+                        let (_, values) = rewrite(&request.statement.sql, row)?;
+                        total += self.inner.execute_ddl(&sql, &values).await?;
+                    }
+                    total
+                } else {
+                    self.inner.execute_batch(&sql, rows).await?
+                };
                 if request.auto_commit {
                     self.inner.commit().await?;
                 }
-                Ok(Reply::Affected(n))
+                Ok(Reply::Affected(total))
             }
         }
     }
@@ -468,5 +541,214 @@ mod bridge_tests {
         };
         let reply = typed.execute(request).await.unwrap();
         assert!(matches!(reply, Reply::Affected(3)));
+    }
+
+    /// A legacy mock recording the exact call sequence, for the routing
+    /// tests of the extended bridge paths.
+    #[derive(Default)]
+    struct Recording {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl OracleBackend for Recording {
+        async fn open_cursor(
+            &self,
+            sql: &str,
+            _binds: &[crate::wire::BindValue],
+            _caps: DescribeCaps,
+        ) -> Result<Box<dyn OracleCursor>> {
+            self.calls.lock().unwrap().push(format!("cursor:{sql}"));
+            Ok(Box::new(QueryResult {
+                columns: vec![],
+                rows: vec![],
+            }))
+        }
+
+        async fn execute_simple(
+            &self,
+            sql: &str,
+            _binds: &[crate::wire::BindValue],
+        ) -> Result<u64> {
+            self.calls.lock().unwrap().push(format!("simple:{sql}"));
+            Ok(1)
+        }
+
+        async fn execute_ddl(&self, sql: &str, _binds: &[crate::wire::BindValue]) -> Result<u64> {
+            self.calls.lock().unwrap().push(format!("ddl:{sql}"));
+            Ok(0)
+        }
+
+        async fn execute_returning(
+            &self,
+            sql: &str,
+            _binds: &[crate::wire::BindValue],
+        ) -> Result<(u64, Vec<Vec<Option<Vec<u8>>>>)> {
+            self.calls.lock().unwrap().push(format!("returning:{sql}"));
+            Ok((1, vec![vec![Some(vec![7u8])]]))
+        }
+
+        async fn execute_batch(
+            &self,
+            sql: &str,
+            rows: &[Vec<crate::wire::BindValue>],
+        ) -> Result<u64> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("batch:{sql}x{}", rows.len()));
+            Ok(rows.len() as u64)
+        }
+
+        async fn session_statement(&self, oracle_sql: &str) -> Option<Result<u64>> {
+            if oracle_sql.to_ascii_uppercase().starts_with("ALTER SESSION") {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("session:{oracle_sql}"));
+                Some(Ok(0))
+            } else {
+                None
+            }
+        }
+
+        async fn commit(&self) -> Result<()> {
+            self.calls.lock().unwrap().push("commit".to_string());
+            Ok(())
+        }
+
+        async fn cancel(&self) {}
+    }
+
+    fn single<'a>(
+        stmt: &'a Statement,
+        values: &'a [crate::wire::BindValue],
+        auto_commit: bool,
+    ) -> Request<'a> {
+        Request {
+            statement: stmt,
+            input: Input::Single(values),
+            describe: DescribeCaps::LENIENT,
+            cancel: crate::contract::CancelToken::new(),
+            auto_commit,
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_intercepts_session_statements_before_rewrite() {
+        let backend = std::sync::Arc::new(Recording::default());
+        let typed = LegacyBridge::new(backend.clone());
+        let stmt = Statement::new("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'");
+        typed.execute(single(&stmt, &[], false)).await.unwrap();
+        let calls = backend.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec!["session:ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'"],
+            "session hook intercepts with the ORIGINAL text, no rewrite"
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_routes_returning_into_after_stripping() {
+        let backend = std::sync::Arc::new(Recording::default());
+        let typed = LegacyBridge::new(backend.clone());
+        let stmt = Statement::new("UPDATE t SET a = 1 RETURNING id INTO :out0");
+        let reply = typed.execute(single(&stmt, &[], false)).await.unwrap();
+        match reply {
+            Reply::Returning { affected, by_row } => {
+                assert_eq!(affected, 1);
+                assert_eq!(by_row.len(), 1);
+            }
+            other => panic!("expected Returning, got {other:?}"),
+        }
+        let calls = backend.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0].starts_with("returning:") && !calls[0].contains("INTO"),
+            "INTO stripped before the legacy backend sees it: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_routes_ddl_to_execute_ddl() {
+        let backend = std::sync::Arc::new(Recording::default());
+        let typed = LegacyBridge::new(backend.clone());
+        let stmt = Statement::new("CREATE TABLE t (a NUMBER)");
+        let reply = typed.execute(single(&stmt, &[], false)).await.unwrap();
+        assert!(matches!(reply, Reply::Affected(0)));
+        assert_eq!(
+            backend.calls.lock().unwrap().clone(),
+            vec!["ddl:CREATE TABLE t (a NUMBER)"]
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_batch_routes_to_execute_batch_once() {
+        let backend = std::sync::Arc::new(Recording::default());
+        let typed = LegacyBridge::new(backend.clone());
+        let stmt = Statement::new("INSERT INTO t VALUES (:1)");
+        let rows = vec![
+            vec![crate::wire::BindValue::Number("1".to_string())],
+            vec![crate::wire::BindValue::Number("2".to_string())],
+        ];
+        let request = Request {
+            statement: &stmt,
+            input: Input::Batch(&rows),
+            describe: DescribeCaps::LENIENT,
+            cancel: crate::contract::CancelToken::new(),
+            auto_commit: true,
+        };
+        let reply = typed.execute(request).await.unwrap();
+        assert!(matches!(reply, Reply::Affected(2)));
+        let calls = backend.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec!["batch:INSERT INTO t VALUES (:1)x2", "commit"],
+            "one batch call, then exactly one commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_batch_ddl_runs_per_row() {
+        let backend = std::sync::Arc::new(Recording::default());
+        let typed = LegacyBridge::new(backend.clone());
+        let stmt = Statement::new("CREATE TABLE t (a NUMBER)");
+        let rows = vec![vec![], vec![]];
+        let request = Request {
+            statement: &stmt,
+            input: Input::Batch(&rows),
+            describe: DescribeCaps::LENIENT,
+            cancel: crate::contract::CancelToken::new(),
+            auto_commit: false,
+        };
+        typed.execute(request).await.unwrap();
+        let calls = backend.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                "ddl:CREATE TABLE t (a NUMBER)",
+                "ddl:CREATE TABLE t (a NUMBER)"
+            ],
+            "DDL batches replicate the legacy per-row execution"
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_autocommit_exactly_once_on_success_only() {
+        let backend = std::sync::Arc::new(Recording::default());
+        let typed = LegacyBridge::new(backend.clone());
+        let stmt = Statement::new("UPDATE t SET a = 1");
+        typed.execute(single(&stmt, &[], true)).await.unwrap();
+        assert_eq!(
+            backend.calls.lock().unwrap().clone(),
+            vec!["simple:UPDATE t SET a = 1", "commit"]
+        );
+        // No autocommit requested: no commit.
+        backend.calls.lock().unwrap().clear();
+        typed.execute(single(&stmt, &[], false)).await.unwrap();
+        assert_eq!(
+            backend.calls.lock().unwrap().clone(),
+            vec!["simple:UPDATE t SET a = 1"]
+        );
     }
 }

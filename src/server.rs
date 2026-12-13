@@ -2393,6 +2393,11 @@ pub(crate) fn is_query_for_bridge(sql: &str) -> bool {
     is_query_statement(sql)
 }
 
+#[allow(dead_code)] // transitional: used by the bridge's execute path
+pub(crate) fn is_ddl_for_bridge(sql: &str) -> bool {
+    is_ddl_statement(sql)
+}
+
 fn is_query_statement(sql: &str) -> bool {
     // A parenthesised leading subquery — `(SELECT ...) UNION (SELECT ...)`,
     // `(SELECT ...)` — is still a query. Strip leading `(` and whitespace before
