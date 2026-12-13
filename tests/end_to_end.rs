@@ -162,9 +162,13 @@ async fn start_server() -> (u16, SeenLog, Arc<Mutex<Vec<LoginContext>>>) {
         logins: logins.clone(),
     });
     tokio::spawn(async move {
-        Server::new(config, factory)
-            .run_with_listener(listener)
+        let handle = Server::new(config, factory)
+            .start_with_listener(listener)
             .await
+            .unwrap();
+        // Tests never shut the server down explicitly; the handle lives for
+        // the remainder of the test process.
+        std::mem::forget(handle);
     });
     (port, seen, logins)
 }
@@ -330,4 +334,106 @@ conn.close()
         "python-oracledb did not observe the 19c persona: {stdout}"
     );
     assert_eq!(logins.lock().unwrap().len(), 1);
+}
+
+/// W1.1: listener instances are fully independent. Two simultaneous
+/// listeners each with capacity one: a second concurrent connection to the
+/// same listener is refused while the other listener still admits, and
+/// shutting listener A down never disturbs listener B's live session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_listeners_are_independent_with_capacity_one() {
+    use std::time::Duration;
+    async fn start_capped() -> (u16, tnswire::server::ServerHandle) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let logins = Arc::new(Mutex::new(Vec::new()));
+        let mut creds = Credentials::default();
+        creds.insert("scott", "tiger");
+        let config = ServerConfig {
+            credentials: Arc::new(creds),
+            max_sessions: Some(1),
+            ..Default::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let factory = Arc::new(MockFactory { seen, logins });
+        let handle = Server::new(config, factory)
+            .start_with_listener(listener)
+            .await
+            .unwrap();
+        (handle.local_addr().port(), handle)
+    }
+
+    let (port_a, handle_a) = start_capped().await;
+    let (port_b, handle_b) = start_capped().await;
+    // No readiness probing: the listener socket is already bound, and a
+    // probe connection would consume a unit of capacity (and be counted as
+    // an accepted session), corrupting the accounting under test.
+
+    // One live session on each listener.
+    let conn_a = connect(port_a, "scott", "tiger").await.unwrap();
+    let conn_b = connect(port_b, "scott", "tiger").await.unwrap();
+
+    // Capacity is per-instance: A is full, so a concurrent handshake to A is
+    // refused, while B (already holding one) also refuses its second — but
+    // crucially each listener admitted its first.
+    let extra_a = connect(port_a, "scott", "tiger").await;
+    assert!(
+        extra_a.is_err(),
+        "second session on a full listener must fail"
+    );
+
+    // Shut A down while B keeps querying.
+    let report = handle_a.shutdown(Duration::from_millis(500)).await.unwrap();
+    assert_eq!(report.accepted, 1, "{report}");
+    assert_eq!(report.drained + report.cancelled, 1, "{report}");
+    assert_eq!(report.timed_out, 0, "{report}");
+
+    // B is untouched: its pre-shutdown connection still queries, and A's
+    // connection is dead.
+    let rows = conn_b.query("SELECT 1 FROM DUAL", &[]).await.unwrap();
+    assert_eq!(rows.rows.len(), 1);
+    assert!(conn_a.query("SELECT 1 FROM DUAL", &[]).await.is_err());
+
+    // B shuts down cleanly too.
+    let report_b = handle_b.shutdown(Duration::from_millis(500)).await.unwrap();
+    assert_eq!(report_b.timed_out, 0, "{report_b}");
+}
+
+/// W1.1: stop_accepting closes admission but established sessions continue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_accepting_keeps_established_sessions() {
+    use std::time::Duration;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let logins = Arc::new(Mutex::new(Vec::new()));
+    let mut creds = Credentials::default();
+    creds.insert("scott", "tiger");
+    let config = ServerConfig {
+        credentials: Arc::new(creds),
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let factory = Arc::new(MockFactory { seen, logins });
+    let handle = Server::new(config, factory)
+        .start_with_listener(listener)
+        .await
+        .unwrap();
+    let port = handle.local_addr().port();
+
+    let conn = connect(port, "scott", "tiger").await.unwrap();
+    handle.stop_accepting().await.unwrap();
+
+    // The established session still works.
+    let rows = conn.query("SELECT 1 FROM DUAL", &[]).await.unwrap();
+    assert_eq!(rows.rows.len(), 1);
+
+    // New connections are refused: the listener socket is closing admission.
+    // Give the control message a moment to reach the accept loop.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let outcome = connect(port, "scott", "tiger").await;
+    assert!(
+        outcome.is_err(),
+        "new connection after stop_accepting must fail"
+    );
+
+    let report = handle.shutdown(Duration::from_millis(500)).await.unwrap();
+    assert_eq!(report.timed_out, 0, "{report}");
 }

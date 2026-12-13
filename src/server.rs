@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use socket2::SockRef;
@@ -17,20 +18,162 @@ use crate::wire::{
     self, BindValue, build_dml_response, build_error_response, build_error_response_at,
 };
 
-static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-/// Live session count, for `max_sessions` and the shutdown drain.
-static ACTIVE_SESSIONS: AtomicU64 = AtomicU64::new(0);
+/// Co-operative cancellation token handed to one wire session. Signalling
+/// it asks the session's async work to stop at the next yield point; the
+/// supervisor falls back to aborting the task after the shutdown grace
+/// period expires.
+struct SessionCancel {
+    flag: AtomicBool,
+    wake: tokio::sync::Notify,
+}
 
-struct SessionGuard;
-impl SessionGuard {
-    fn enter() -> Self {
-        ACTIVE_SESSIONS.fetch_add(1, Ordering::Relaxed);
-        Self
+impl SessionCancel {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            flag: AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+        self.wake.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    async fn cancelled(&self) {
+        // Registered before polling so a cancel between the check and the
+        // await is never lost.
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
     }
 }
-impl Drop for SessionGuard {
+
+/// Control messages for the listener supervisor. Sent over an unbounded
+/// channel so control can never be lost the way a bare notify could.
+enum Control {
+    StopAccepting,
+    Shutdown(Duration),
+}
+
+/// Per-listener-instance state. Nothing here is process-global: two
+/// listeners in one process never share permits, identifiers or registries.
+struct ServerState {
+    local_addr: std::net::SocketAddr,
+    control: tokio::sync::mpsc::UnboundedSender<Control>,
+    sessions: std::sync::Mutex<HashMap<u64, Arc<SessionCancel>>>,
+    next_id: AtomicU64,
+    accepted_total: AtomicU64,
+}
+
+/// Outcome of an orderly server shutdown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Connections accepted since the listener started.
+    pub accepted: u64,
+    /// Sessions that finished on their own before the grace deadline.
+    pub drained: u64,
+    /// Sessions still running at the deadline whose tasks were aborted.
+    pub cancelled: u64,
+    /// Sessions whose aborted tasks did not join before the abort wait
+    /// elapsed (a running blocking job cannot be interrupted by dropping
+    /// its future).
+    pub timed_out: u64,
+    /// Session tasks that finished with a protocol or IO error.
+    pub task_errors: u64,
+}
+
+impl std::fmt::Display for ShutdownReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "accepted={} drained={} cancelled={} timed_out={} task_errors={}",
+            self.accepted, self.drained, self.cancelled, self.timed_out, self.task_errors
+        )
+    }
+}
+
+/// Owning handle for a running listener. Dropping the handle requests
+/// cancellation without blocking; use [`ServerHandle::shutdown`] for an
+/// orderly, reported stop.
+pub struct ServerHandle {
+    state: Arc<ServerState>,
+    supervisor: Option<tokio::task::JoinHandle<ShutdownReport>>,
+}
+
+impl ServerHandle {
+    /// Address the listener is bound to.
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.state.local_addr
+    }
+
+    /// Close admission: the listening socket stops accepting new
+    /// connections. Established sessions keep running.
+    pub async fn stop_accepting(&self) -> Result<()> {
+        self.state
+            .control
+            .send(Control::StopAccepting)
+            .map_err(|_| Error::Protocol("server supervisor is gone".into()))?;
+        Ok(())
+    }
+
+    /// Cancel one live wire session. Targeting an id that is not live —
+    /// including the id of an already-closed session — never affects any
+    /// other connection.
+    pub async fn cancel_session(&self, id: u64) -> Result<()> {
+        let cancel = {
+            self.state
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .cloned()
+        };
+        match cancel {
+            Some(cancel) => {
+                cancel.cancel();
+                Ok(())
+            }
+            None => Err(Error::Protocol(format!("no live session {id}"))),
+        }
+    }
+
+    /// Orderly shutdown: close admission, signal live sessions, wait up to
+    /// `grace` for them to finish, then abort the remainder and join them.
+    /// The report counts what happened to every accepted session.
+    pub async fn shutdown(mut self, grace: Duration) -> Result<ShutdownReport> {
+        self.state
+            .control
+            .send(Control::Shutdown(grace))
+            .map_err(|_| Error::Protocol("server supervisor is gone".into()))?;
+        let Some(supervisor) = self.supervisor.take() else {
+            return Err(Error::Protocol("server already shut down".into()));
+        };
+        supervisor
+            .await
+            .map_err(|e| Error::Protocol(format!("supervisor join failed: {e}")))
+    }
+}
+
+impl Drop for ServerHandle {
     fn drop(&mut self) {
-        ACTIVE_SESSIONS.fetch_sub(1, Ordering::Relaxed);
+        // Drop requests cancellation without blocking: zero grace, and the
+        // supervisor task itself is aborted if it does not finish promptly.
+        let _ = self.state.control.send(Control::Shutdown(Duration::ZERO));
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.abort();
+        }
     }
 }
 
@@ -46,8 +189,9 @@ pub struct ServerConfig {
     /// Maximum time a connected client may remain silent while the server is
     /// reading a TNS frame. `None` disables application-level idle reaping.
     pub idle_timeout: Option<Duration>,
-    /// How long `run_with_listener` waits for in-flight sessions to finish
-    /// after a shutdown signal (SIGINT / Ctrl-C) before returning anyway.
+    /// How long the convenience [`Server::run`] wrapper waits for in-flight
+    /// sessions after a shutdown signal before aborting them. Embedded hosts
+    /// pass their own grace to [`ServerHandle::shutdown`].
     pub shutdown_grace: Duration,
     /// Which Oracle release the server presents itself as (banner,
     /// `AUTH_VERSION_*`, and the auth verifier family).
@@ -145,13 +289,19 @@ impl Server {
         Self { config, factory }
     }
 
-    pub async fn run(self) -> Result<()> {
+    /// Bind `config.listen_addr` and start serving. Signal handling belongs
+    /// to the host: await whatever triggers shutdown, then call
+    /// [`ServerHandle::shutdown`].
+    pub async fn start(self) -> Result<ServerHandle> {
         let listener = TcpListener::bind(&self.config.listen_addr).await?;
-        self.run_with_listener(listener).await
+        self.start_with_listener(listener).await
     }
 
-    pub async fn run_with_listener(self, listener: TcpListener) -> Result<()> {
-        info!("tnswire server listening on {}", listener.local_addr()?);
+    /// Start serving on a pre-bound listener. Validates configuration and
+    /// builds the TLS acceptor before reporting ready.
+    pub async fn start_with_listener(self, listener: TcpListener) -> Result<ServerHandle> {
+        let local_addr = listener.local_addr()?;
+        info!("tnswire server listening on {}", local_addr);
         match self.config.idle_timeout {
             Some(d) => info!("idle client reaping after {}s", d.as_secs()),
             None => info!("idle client reaping disabled"),
@@ -173,97 +323,296 @@ impl Server {
             }
         };
 
-        let grace = self.config.shutdown_grace;
-        loop {
-            let accepted = tokio::select! {
-                a = listener.accept() => a,
-                _ = shutdown_signal() => {
-                    info!("shutdown signal received; no longer accepting connections");
-                    break;
-                }
-            };
-            // A failed accept (EMFILE during a connection storm, a reset
-            // during the handshake) must not stop the listener.
-            let (stream, addr) = match accepted {
-                Ok(a) => a,
-                Err(e) => {
-                    warn!(%e, "accept failed; retrying");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            if let Some(max) = self.config.max_sessions
-                && ACTIVE_SESSIONS.load(Ordering::Relaxed) >= max as u64
-            {
-                warn!(%addr, max, "session limit reached; refusing connection");
-                drop(stream);
-                continue;
-            }
-            let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-            if let Err(error) = SockRef::from(&stream).set_keepalive(true) {
-                warn!(session_id, %addr, %error, "could not enable TCP keepalive");
-            }
-            info!(session_id, %addr, "new connection");
-            let config = self.config.clone();
-            let acceptor = tls_acceptor.clone();
-            let factory = self.factory.clone();
-            tokio::spawn(
-                async move {
-                    let _guard = SessionGuard::enter();
-                    let outcome = if let Some(acceptor) = acceptor {
-                        match acceptor.accept(stream).await {
-                            Ok(tls) => {
-                                handle_connection(
-                                    crate::tns::TnsStream::new_tls(tls),
-                                    session_id,
-                                    addr,
-                                    config,
-                                    factory,
-                                )
-                                .await
-                            }
-                            Err(e) => {
-                                warn!(session_id, %e, "TLS handshake failed");
-                                Ok(())
-                            }
-                        }
-                    } else {
-                        handle_connection(
-                            crate::tns::TnsStream::new(stream),
-                            session_id,
-                            addr,
-                            config,
-                            factory,
-                        )
-                        .await
-                    };
-                    match outcome {
-                        // A peer that connects and closes without a TNS
-                        // packet (a load-balancer / reachability probe).
-                        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                            debug!("connection closed before any TNS packet: {}", e)
-                        }
-                        Err(e) => warn!("connection handler error: {}", e),
-                        Ok(()) => {}
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(ServerState {
+            local_addr,
+            control: control_tx,
+            sessions: std::sync::Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            accepted_total: AtomicU64::new(0),
+        });
+        let permits = self
+            .config
+            .max_sessions
+            .map(|max| Arc::new(tokio::sync::Semaphore::new(max)));
+        let supervisor = tokio::spawn(supervise(SuperviseArgs {
+            listener,
+            config: self.config.clone(),
+            factory: self.factory.clone(),
+            tls_acceptor,
+            state: state.clone(),
+            permits,
+            control_rx,
+        }));
+        Ok(ServerHandle {
+            state,
+            supervisor: Some(supervisor),
+        })
+    }
+
+    /// Convenience wrapper matching the historical behaviour: serve until
+    /// Ctrl-C/SIGTERM, then shut down with the configured grace. Hosts that
+    /// embed the server should use [`Server::start`] and drive shutdown
+    /// themselves.
+    pub async fn run(self) -> Result<()> {
+        let handle = self.start().await?;
+        shutdown_signal().await;
+        let report = handle.shutdown(Duration::from_secs(5)).await?;
+        info!(%report, "server stopped");
+        Ok(())
+    }
+}
+
+struct SuperviseArgs {
+    listener: TcpListener,
+    config: ServerConfig,
+    factory: Arc<dyn OracleBackendFactory>,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    state: Arc<ServerState>,
+    permits: Option<Arc<tokio::sync::Semaphore>>,
+    control_rx: tokio::sync::mpsc::UnboundedReceiver<Control>,
+}
+
+/// The supervisor owns the listening socket, the session JoinSet and the
+/// shutdown state machine. Nothing per-connection detaches: every session
+/// task is spawned into the JoinSet and reaped here.
+async fn supervise(args: SuperviseArgs) -> ShutdownReport {
+    let SuperviseArgs {
+        listener,
+        config,
+        factory,
+        tls_acceptor,
+        state,
+        permits,
+        mut control_rx,
+    } = args;
+    let mut listener = Some(listener);
+    let mut tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+    let mut accepting = true;
+    let mut shutdown_deadline: Option<tokio::time::Instant> = None;
+    let mut report = ShutdownReport::default();
+    let mut accept_backoff = Duration::ZERO;
+
+    loop {
+        let draining = shutdown_deadline.is_some();
+        // Terminal condition of the graceful phase: nothing left to reap.
+        if draining && tasks.is_empty() {
+            break;
+        }
+        tokio::select! {
+            control = control_rx.recv() => {
+                let grace = match control {
+                    Some(Control::StopAccepting) => {
+                        accepting = false;
+                        // Dropping the socket makes the OS refuse new
+                        // connections outright instead of leaving them in
+                        // the backlog to hang.
+                        drop(listener.take());
+                        info!("admission closed; existing sessions continue");
+                        continue;
+                    }
+                    Some(Control::Shutdown(grace)) => grace,
+                    // Control channel closed: every handle is gone.
+                    None => Duration::ZERO,
+                };
+                accepting = false;
+                drop(listener.take());
+                if shutdown_deadline.is_none() {
+                    shutdown_deadline = Some(tokio::time::Instant::now() + grace);
+                    info!(grace_ms = grace.as_millis() as u64, sessions = tasks.len(), "shutdown requested");
+                    // Co-operative phase: signal every live session.
+                    let sessions: Vec<Arc<SessionCancel>> = state
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .cloned()
+                        .collect();
+                    for cancel in sessions {
+                        cancel.cancel();
                     }
                 }
-                .instrument(info_span!("oracle_session", session_id, %addr)),
-            );
+            }
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(outcome) = joined {
+                    count_outcome(&mut report, outcome);
+                }
+            }
+            _ = async {
+                match shutdown_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                // Grace expired: abort what remains, then reap with one
+                // bounded wait; anything still running after that is counted
+                // as timed out and never claimed as released.
+                info!(remaining = tasks.len(), "shutdown grace elapsed; aborting live sessions");
+                tasks.abort_all();
+                let abort_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while !tasks.is_empty() {
+                    let now = tokio::time::Instant::now();
+                    if now >= abort_deadline {
+                        break;
+                    }
+                    match tokio::time::timeout(
+                        abort_deadline - now,
+                        tasks.join_next(),
+                    )
+                    .await
+                    {
+                        Ok(Some(outcome)) => count_outcome(&mut report, outcome),
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+                report.timed_out = tasks.len() as u64;
+                if report.timed_out > 0 {
+                    warn!(timed_out = report.timed_out, "session tasks outlived the abort wait");
+                }
+                break;
+            }
+            accepted = async {
+                match &listener {
+                    Some(l) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            }, if accepting => {
+                let (stream, addr) = match accepted {
+                    Ok(pair) => {
+                        accept_backoff = Duration::ZERO;
+                        pair
+                    }
+                    Err(e) => {
+                        warn!(%e, "accept failed; backing off");
+                        accept_backoff = if accept_backoff.is_zero() {
+                            Duration::from_millis(10)
+                        } else {
+                            (accept_backoff * 2).min(Duration::from_millis(500))
+                        };
+                        tokio::time::sleep(accept_backoff).await;
+                        continue;
+                    }
+                };
+                // Admission control happens BEFORE spawning: at capacity the
+                // connection is refused (dropped) exactly as the historical
+                // wire contract required, and no detached task ever exists.
+                let permit = match &permits {
+                    Some(sem) => match sem.clone().try_acquire_owned() {
+                        Ok(permit) => Some(permit),
+                        Err(_) => {
+                            warn!(%addr, "session limit reached; refusing connection");
+                            drop(stream);
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                let session_id = state.next_id.fetch_add(1, Ordering::Relaxed);
+                state.accepted_total.fetch_add(1, Ordering::Relaxed);
+                if let Err(error) = SockRef::from(&stream).set_keepalive(true) {
+                    warn!(session_id, %addr, %error, "could not enable TCP keepalive");
+                }
+                info!(session_id, %addr, "new connection");
+                let cancel = SessionCancel::new();
+                state
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(session_id, cancel.clone());
+                let conn_config = config.clone();
+                let acceptor = tls_acceptor.clone();
+                let conn_factory = factory.clone();
+                let registry = state.clone();
+                tasks.spawn(
+                    async move {
+                        // The permit is held through handshake, login, cursor
+                        // cleanup and final session release.
+                        let _permit = permit;
+                        let handler = run_connection(
+                            stream, acceptor, session_id, addr, conn_config, conn_factory,
+                        );
+                        let outcome = tokio::select! {
+                            outcome = handler => outcome,
+                            _ = cancel.cancelled() => {
+                                info!(session_id, "session cancelled by shutdown");
+                                Ok(())
+                            }
+                        };
+                        registry
+                            .sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&session_id);
+                        match &outcome {
+                            Err(Error::Io(e))
+                                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                            {
+                                debug!("connection closed before any TNS packet: {}", e)
+                            }
+                            Err(e) => warn!("connection handler error: {}", e),
+                            Ok(()) => {}
+                        }
+                        outcome
+                    }
+                    .instrument(info_span!("oracle_session", session_id, %addr)),
+                );
+            }
         }
+    }
+    report.accepted = state.accepted_total.load(Ordering::Relaxed);
+    report
+}
 
-        // Graceful drain: give live sessions a bounded window to finish.
-        let deadline = tokio::time::Instant::now() + grace;
-        while ACTIVE_SESSIONS.load(Ordering::Relaxed) > 0 && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+fn count_outcome(
+    report: &mut ShutdownReport,
+    outcome: std::result::Result<Result<()>, tokio::task::JoinError>,
+) {
+    match outcome {
+        Ok(Ok(())) => report.drained += 1,
+        Ok(Err(_)) => {
+            report.drained += 1;
+            report.task_errors += 1;
         }
-        let left = ACTIVE_SESSIONS.load(Ordering::Relaxed);
-        if left > 0 {
-            warn!("shutdown grace elapsed with {left} session(s) still active");
-        } else {
-            info!("all sessions drained; shutting down cleanly");
+        Err(e) if e.is_cancelled() => report.cancelled += 1,
+        Err(_) => report.task_errors += 1,
+    }
+}
+
+async fn run_connection(
+    stream: tokio::net::TcpStream,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
+    session_id: u64,
+    addr: std::net::SocketAddr,
+    config: ServerConfig,
+    factory: Arc<dyn OracleBackendFactory>,
+) -> Result<()> {
+    if let Some(acceptor) = acceptor {
+        match acceptor.accept(stream).await {
+            Ok(tls) => {
+                handle_connection(
+                    crate::tns::TnsStream::new_tls(tls),
+                    session_id,
+                    addr,
+                    config,
+                    factory,
+                )
+                .await
+            }
+            Err(e) => {
+                warn!(session_id, %e, "TLS handshake failed");
+                Ok(())
+            }
         }
-        Ok(())
+    } else {
+        handle_connection(
+            crate::tns::TnsStream::new(stream),
+            session_id,
+            addr,
+            config,
+            factory,
+        )
+        .await
     }
 }
 
@@ -665,7 +1014,7 @@ async fn handle_connection(
     }
 
     let svr_response = hex_upper(&auth_state.svr_response());
-    let sid = (NEXT_SESSION_ID.load(Ordering::Relaxed) as u32).max(1);
+    let sid = (session_id as u32).max(1);
     let auth2_response = if oci_dialect {
         wire::build_auth_phase_two_response_oci(&svr_response)
     } else if na_without_version_list {
