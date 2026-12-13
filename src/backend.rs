@@ -64,7 +64,28 @@ impl std::fmt::Debug for LoginContext {
 /// [`OracleBackend`] implementation.
 #[async_trait::async_trait]
 pub trait OracleBackendFactory: Send + Sync {
-    async fn open_session(&self, login: LoginContext) -> Result<Arc<dyn OracleBackend>>;
+    /// Legacy session boundary, required only until every consumer
+    /// migrates. The default errors explicitly: a factory overriding
+    /// [`OracleBackendFactory::open_typed_session`] alone is a complete
+    /// implementation. Deleted together with [`OracleBackend`].
+    async fn open_session(&self, _login: LoginContext) -> Result<Arc<dyn OracleBackend>> {
+        Err(crate::error::Error::ora(
+            900,
+            "this factory provides only the typed session surface",
+        ))
+    }
+
+    /// W2 typed session boundary. The session loop drives this surface;
+    /// the default adapts the legacy [`OracleBackend`] through the
+    /// crate-private transitional bridge while consumers migrate. Override
+    /// it with a native typed session — when every consumer does,
+    /// `open_session`, [`OracleBackend`] and the bridge are deleted.
+    async fn open_typed_session(
+        &self,
+        login: LoginContext,
+    ) -> Result<Arc<dyn crate::contract::BackendSession>> {
+        Ok(Arc::new(LegacyBridge::new(self.open_session(login).await?)))
+    }
 }
 
 /// Backend operations required by the Oracle session loop. Keeping this

@@ -9,17 +9,27 @@
 //! ```
 //!
 //! Login is `scott` / `tiger`.
+//!
+//! This example is the reference implementation of the typed W2 backend
+//! contract: one `BackendSession` per authenticated connection, execution
+//! kinds reported as typed `Reply` values, no statement-text dispatch
+//! anywhere in the wire layer. The tiny SQL grammar the mock understands:
+//!
+//! - `SELECT <n> FROM DUAL` — one row, value `n`;
+//! - `SELECT LEVEL FROM DUAL CONNECT BY LEVEL <= <n>` — rows 1..=n, the
+//!   many-row fixture (also valid Oracle syntax);
+//! - anything else mutating — an empty success;
+//! - anything else querying — ORA-00942.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use tnswire::backend::{
-    DescribeCaps, LoginContext, OracleBackend, OracleBackendFactory, OracleCursor,
-};
+use tnswire::backend::{LoginContext, OracleBackendFactory, OracleCursor};
+use tnswire::contract::{BackendSession, Input, Reply, Request, Statement};
 use tnswire::credentials::Credentials;
 use tnswire::error::{Error, Result};
 use tnswire::server::{Server, ServerConfig};
-use tnswire::wire::{self, BindValue, ColumnMeta};
+use tnswire::wire::{self, ColumnMeta};
 
 struct MockCursor {
     columns: Vec<ColumnMeta>,
@@ -52,49 +62,72 @@ impl OracleCursor for MockCursor {
     }
 }
 
-/// The tiniest possible backend: understands `SELECT <n> FROM DUAL` and
-/// answers everything else with an empty success or an Oracle error.
-struct MockBackend;
+fn number_row(n: i64) -> Vec<Option<Vec<u8>>> {
+    vec![Some(wire::encode_oracle_number_i64(n))]
+}
 
-#[async_trait::async_trait]
-impl OracleBackend for MockBackend {
-    async fn open_cursor(
-        &self,
-        sql: &str,
-        _binds: &[BindValue],
-        _caps: DescribeCaps,
-    ) -> Result<Box<dyn OracleCursor>> {
+/// The tiniest possible typed backend. Execution kind is the backend's own
+/// decision reported as a typed [`Reply`] — exactly the W2 contract.
+struct MockSession;
+
+impl MockSession {
+    fn cursor_for(sql: &str) -> Result<MockCursor> {
         let upper = sql.to_ascii_uppercase();
+        // `SELECT LEVEL FROM DUAL CONNECT BY LEVEL <= <n>` — the many-row
+        // fixture, valid Oracle syntax the mock evaluates from memory.
+        if upper.contains("CONNECT BY") {
+            let n: i64 = upper
+                .rsplit_once("<=")
+                .and_then(|(_, tail)| tail.trim().trim_end_matches(';').parse().ok())
+                .unwrap_or(1);
+            return Ok(MockCursor {
+                columns: vec![ColumnMeta::number("LEVEL", 38, 0)],
+                rows: (1..=n).map(number_row).collect(),
+            });
+        }
         if !upper.contains("DUAL") {
             // Error::Ora carries an exact Oracle identity to the client.
             return Err(Error::ora(942, "table or view does not exist"));
         }
-        let n: i64 = sql
+        let n: i64 = upper
             .split_whitespace()
             .nth(1)
             .and_then(|tok| tok.parse().ok())
             .unwrap_or(1);
-        Ok(Box::new(MockCursor {
+        Ok(MockCursor {
             columns: vec![ColumnMeta::number("N", 38, 0)],
             // Rows cross the boundary already encoded in Oracle's TTC form.
-            rows: VecDeque::from(vec![vec![Some(wire::encode_oracle_number_i64(n))]]),
-        }))
+            rows: VecDeque::from(vec![number_row(n)]),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl BackendSession for MockSession {
+    async fn execute(&self, request: Request<'_>) -> Result<Reply> {
+        let _shape_checked: &Statement = request.statement;
+        let sql: String = request.statement.sql.trim_start().to_ascii_uppercase();
+        let querying =
+            sql.starts_with("SELECT") || sql.starts_with("WITH") || sql.starts_with("(SELECT");
+        if querying {
+            if matches!(request.input, Input::Batch(_)) {
+                return Err(Error::ora(900, "batch queries are meaningless"));
+            }
+            Ok(Reply::Rows(Box::new(Self::cursor_for(
+                &request.statement.sql,
+            )?)))
+        } else {
+            // Mutations and DDL succeed vacuously: the mock keeps no state.
+            Ok(Reply::Affected(0))
+        }
     }
 
-    async fn execute_simple(&self, _sql: &str, _binds: &[BindValue]) -> Result<u64> {
-        Ok(0)
+    async fn commit(&self) -> Result<()> {
+        Ok(())
     }
 
-    async fn execute_ddl(&self, _sql: &str, _binds: &[BindValue]) -> Result<u64> {
-        Ok(0)
-    }
-
-    async fn execute_returning(
-        &self,
-        _sql: &str,
-        _binds: &[BindValue],
-    ) -> Result<(u64, Vec<Vec<Option<Vec<u8>>>>)> {
-        Ok((0, Vec::new()))
+    async fn rollback(&self) -> Result<()> {
+        Ok(())
     }
 
     async fn cancel(&self) {}
@@ -104,14 +137,16 @@ struct MockFactory;
 
 #[async_trait::async_trait]
 impl OracleBackendFactory for MockFactory {
-    async fn open_session(&self, login: LoginContext) -> Result<Arc<dyn OracleBackend>> {
+    /// The factory implements ONLY the typed boundary — the legacy
+    /// `open_session` default errors and is never called.
+    async fn open_typed_session(&self, login: LoginContext) -> Result<Arc<dyn BackendSession>> {
         // The login is already verified; `login.password` is the cleartext
         // password a real factory would use to open the backend connection.
         eprintln!(
             "session {}: {}@{:?} connected",
             login.session_id, login.username, login.peer_addr
         );
-        Ok(Arc::new(MockBackend))
+        Ok(Arc::new(MockSession))
     }
 }
 

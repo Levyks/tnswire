@@ -9,7 +9,7 @@ use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::auth::{AuthState, hex_upper};
 use crate::backend::{
-    DescribeCaps, LoginContext, OracleBackend, OracleBackendFactory, OracleCursor,
+    DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor,
 };
 use crate::credentials::CredentialSource;
 use crate::error::{Error, Result};
@@ -1168,28 +1168,27 @@ async fn handle_connection(
         session_id,
         profile: profile.clone(),
     };
-    let backend: Arc<dyn OracleBackend> = match factory.open_session(login).await {
-        Ok(backend) => backend,
-        Err(e) => {
-            return backend_connect_error(
-                &mut tns,
-                e,
-                response_completion,
-                newer_describe_framing,
-                oci_dialect,
-            )
-            .await;
-        }
-    };
+    // W2: the session loop drives the typed session contract. Factories
+    // vend native typed sessions once migrated; legacy ones are adapted
+    // through the crate-private transitional bridge (the factory trait's
+    // default), deleted together with `OracleBackend`.
+    let session: std::sync::Arc<dyn crate::contract::BackendSession> =
+        match factory.open_typed_session(login).await {
+            Ok(session) => session,
+            Err(e) => {
+                return backend_connect_error(
+                    &mut tns,
+                    e,
+                    response_completion,
+                    newer_describe_framing,
+                    oci_dialect,
+                )
+                .await;
+            }
+        };
     // Login complete: the absolute pre-login budget no longer applies —
     // long-lived sessions are bounded by the idle timeout alone.
     tns.set_deadline(None);
-
-    // W2: the session loop drives the typed session contract. Legacy
-    // backends are adapted through the crate-private transitional bridge,
-    // deleted together with `OracleBackend` once every consumer migrates.
-    let session: std::sync::Arc<dyn crate::contract::BackendSession> =
-        std::sync::Arc::new(crate::backend::LegacyBridge::new(backend));
     // Statement metadata is scanned once per distinct text and reused on
     // reexecute; the cache is bounded per W1.1.
     let mut statements: FifoCache<String, std::sync::Arc<crate::contract::Statement>> =
