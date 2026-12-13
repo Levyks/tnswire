@@ -296,8 +296,9 @@ impl Default for ServerConfig {
 
 /// The TNS/TTI wire server. Accepts Oracle client connections, runs the TNS
 /// handshake and TTC authentication against the configured credential source,
-/// then serves the session loop on top of whatever [`OracleBackend`] the
-/// factory produces. It knows nothing about the database behind the factory.
+/// then serves the session loop on top of whatever typed
+/// [`BackendSession`](crate::contract::BackendSession) the factory produces.
+/// It knows nothing about the database behind the factory.
 pub struct Server {
     config: ServerConfig,
     factory: Arc<dyn OracleBackendFactory>,
@@ -1166,10 +1167,8 @@ async fn handle_connection(
         session_id,
         profile: profile.clone(),
     };
-    // W2: the session loop drives the typed session contract. Factories
-    // vend native typed sessions once migrated; legacy ones are adapted
-    // through the crate-private transitional bridge (the factory trait's
-    // default), deleted together with `OracleBackend`.
+    // The session loop drives the typed session contract: factories vend
+    // native typed sessions directly.
     let session: std::sync::Arc<dyn crate::contract::BackendSession> =
         match factory.open_typed_session(login).await {
             Ok(session) => session,
@@ -2101,45 +2100,6 @@ fn warn_backend_error(session_id: u64, operation: &str, translated_sql: &str, er
         error = %error,
         "backend query failed"
     );
-}
-
-#[allow(dead_code)] // transitional: used by the bridge's execute path
-pub(crate) fn is_query_for_bridge(sql: &str) -> bool {
-    is_query_statement(sql)
-}
-
-#[allow(dead_code)] // transitional: used by the bridge's execute path
-pub(crate) fn is_ddl_for_bridge(sql: &str) -> bool {
-    is_ddl_statement(sql)
-}
-
-fn is_query_statement(sql: &str) -> bool {
-    // A parenthesised leading subquery — `(SELECT ...) UNION (SELECT ...)`,
-    // `(SELECT ...)` — is still a query. Strip leading `(` and whitespace before
-    // looking at the first keyword.
-    let keyword = sql
-        .trim_start()
-        .trim_start_matches(|c: char| c == '(' || c.is_whitespace())
-        .split_ascii_whitespace()
-        .next()
-        .unwrap_or_default();
-    if keyword.eq_ignore_ascii_case("select")
-        || keyword.eq_ignore_ascii_case("show")
-        || keyword.eq_ignore_ascii_case("explain")
-        || keyword.eq_ignore_ascii_case("values")
-    {
-        return true;
-    }
-    // A CTE is a read unless it embeds DML (a data-modifying CTE), in which case
-    // the client issued it via the DML path and expects a DML-shaped response.
-    if keyword.eq_ignore_ascii_case("with") {
-        let upper = sql.to_ascii_uppercase();
-        return !(upper.contains("INSERT ")
-            || upper.contains("UPDATE ")
-            || upper.contains("DELETE ")
-            || upper.contains("MERGE "));
-    }
-    false
 }
 
 async fn backend_connect_error(

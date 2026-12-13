@@ -10,9 +10,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use oracle_rs::{Config as OracleConfig, Connection as OracleConnection, Value};
-use tnswire::backend::{
-    DescribeCaps, LoginContext, OracleBackend, OracleBackendFactory, OracleCursor,
-};
+use tnswire::backend::{LoginContext, OracleBackendFactory, OracleCursor};
 use tnswire::credentials::Credentials;
 use tnswire::error::{Error, Result};
 use tnswire::server::{OracleVersion, Server, ServerConfig};
@@ -83,45 +81,45 @@ impl MockBackend {
 }
 
 #[async_trait::async_trait]
-impl OracleBackend for MockBackend {
-    async fn open_cursor(
+impl tnswire::contract::BackendSession for MockBackend {
+    async fn execute(
         &self,
-        sql: &str,
-        binds: &[BindValue],
-        _caps: DescribeCaps,
-    ) -> Result<Box<dyn OracleCursor>> {
-        self.record(sql, binds);
+        request: tnswire::contract::Request<'_>,
+    ) -> Result<tnswire::contract::Reply> {
+        use tnswire::contract::{Input, Reply};
+        let sql: &str = &request.statement.sql;
+        let values: &[BindValue] = match request.input {
+            Input::Single(values) => values,
+            Input::Batch(rows) => rows.first().map_or(&[][..], |r| &r[..]),
+        };
+        self.record(sql, values);
         let upper = sql.to_ascii_uppercase();
         if upper.contains("MISSING") {
             return Err(Error::backend("42P01: table \"missing\" does not exist"));
         }
-        Ok(Self::dual_cursor(sql))
-    }
-
-    async fn execute_simple(&self, sql: &str, binds: &[BindValue]) -> Result<u64> {
-        self.record(sql, binds);
-        let upper = sql.to_ascii_uppercase();
-        if upper.contains("MISSING") {
-            return Err(Error::backend("42P01: table \"missing\" does not exist"));
+        if tnswire::wire::split_returning_into(sql).is_some() {
+            return Ok(Reply::Returning {
+                affected: 1,
+                by_row: Vec::new(),
+            });
         }
-        if upper.starts_with("INSERT") {
-            return Ok(3);
+        // Mock kind decision — a test double emulating engine knowledge.
+        let first = upper.split_whitespace().next().unwrap_or_default();
+        if matches!(first, "SELECT" | "WITH") || upper.starts_with("(SELECT") {
+            return Ok(Reply::Rows(MockBackend::dual_cursor(sql)));
         }
-        Ok(0)
+        if first == "INSERT" {
+            return Ok(Reply::Affected(3));
+        }
+        Ok(Reply::Affected(0))
     }
 
-    async fn execute_ddl(&self, sql: &str, binds: &[BindValue]) -> Result<u64> {
-        self.record(sql, binds);
-        Ok(0)
+    async fn commit(&self) -> Result<()> {
+        Ok(())
     }
 
-    async fn execute_returning(
-        &self,
-        sql: &str,
-        binds: &[BindValue],
-    ) -> Result<(u64, Vec<Vec<Option<Vec<u8>>>>)> {
-        self.record(sql, binds);
-        Ok((1, Vec::new()))
+    async fn rollback(&self) -> Result<()> {
+        Ok(())
     }
 
     async fn cancel(&self) {}
@@ -134,7 +132,10 @@ struct MockFactory {
 
 #[async_trait::async_trait]
 impl OracleBackendFactory for MockFactory {
-    async fn open_session(&self, login: LoginContext) -> Result<Arc<dyn OracleBackend>> {
+    async fn open_typed_session(
+        &self,
+        login: LoginContext,
+    ) -> Result<Arc<dyn tnswire::contract::BackendSession>> {
         // The factory receives the verified cleartext-equivalent password.
         assert_eq!(login.password, "tiger");
         assert_eq!(login.oracle_version, OracleVersion::V19c);

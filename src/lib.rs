@@ -101,8 +101,8 @@ pub mod tns;
 pub mod ttc;
 pub mod wire;
 
-pub use backend::{DescribeCaps, LoginContext, OracleBackend, OracleBackendFactory, OracleCursor};
+pub use backend::{DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor};
 pub use credentials::{CredentialSource, Credentials};
 pub use error::{Error, Result};
 pub use server::{OracleVersion, Server, ServerConfig};
-pub use wire::{BindStyle, BindValue, ColumnMeta};
+pub use wire::{BindValue, ColumnMeta};
