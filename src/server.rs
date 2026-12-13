@@ -2191,8 +2191,24 @@ async fn handle_connection(
                     }
                     // A clean logoff commits in Oracle (an abrupt disconnect
                     // rolls back, which dropping the backend connection does).
+                    // W1.3: the commit outcome is propagated whenever a reply
+                    // is still possible — the client must not believe its work
+                    // committed when it did not.
                     if let Err(e) = backend.commit().await {
                         warn!("commit on logoff failed: {}", e);
+                        let (code, message, error_pos) = oracle_error_for_pos(&e);
+                        let _ = write_error_response(
+                            &mut tns,
+                            oci_dialect,
+                            response_completion,
+                            newer_describe_framing,
+                            code,
+                            &message,
+                            error_pos,
+                            req_seq,
+                        )
+                        .await;
+                        break;
                     }
                     if oci_dialect {
                         let _ = tns
