@@ -210,6 +210,19 @@ pub struct ServerConfig {
     /// Refuse new clients beyond this many concurrent sessions (each holds a
     /// backend connection). `None`: no limit.
     pub max_sessions: Option<usize>,
+    /// Maximum simultaneously open server cursors per session. Beyond this a
+    /// new query is rejected with ORA-01000 before any backend work, matching
+    /// Oracle's OPEN_CURSORS enforcement. W1.1 resource budget.
+    pub max_cursors_per_session: usize,
+    /// Maximum entries in each per-session statement cache (OCI cursor-id,
+    /// sequence-to-SQL and id-to-SQL maps). Overflow evicts the oldest
+    /// insertion; a re-execute naming an evicted statement fails with
+    /// ORA-01001 rather than corrupting the client-side cache. W1.1 budget.
+    pub max_cached_statements: usize,
+    /// Maximum wall-clock time from connect to completed login. Idle timeout
+    /// alone is defeated by a slow-drip client sending a byte at a time;
+    /// this bounds the pre-auth phase absolutely. W1.1 budget.
+    pub handshake_timeout: Duration,
 }
 
 /// The Oracle release the server impersonates on the wire.
@@ -271,6 +284,9 @@ impl Default for ServerConfig {
             tls_cert: None,
             tls_key: None,
             max_sessions: None,
+            max_cursors_per_session: 64,
+            max_cached_statements: 128,
+            handshake_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -639,6 +655,52 @@ async fn shutdown_signal() {
     }
 }
 
+/// Insertion-order-bounded map for the per-session statement caches (W1.1).
+/// Overflow evicts the OLDEST insertion; a re-execute naming an evicted
+/// statement then resolves nothing and fails with ORA-01001, which is the
+/// correct response for a statement the server no longer knows — corruption
+/// of the OCI client-side cache is the failure mode this prevents.
+struct FifoCache<K: std::hash::Hash + Eq + Clone, V> {
+    map: std::collections::HashMap<K, V>,
+    order: std::collections::VecDeque<K>,
+    cap: usize,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V> FifoCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while self.map.len() >= self.cap {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.map.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.map.iter()
+    }
+}
+
 async fn handle_connection(
     mut tns: TnsStream,
     session_id: u64,
@@ -647,6 +709,10 @@ async fn handle_connection(
     factory: Arc<dyn OracleBackendFactory>,
 ) -> Result<()> {
     tns.set_idle_timeout(config.idle_timeout);
+    // W1.1: absolute pre-login budget. A slow-drip client resetting the idle
+    // timeout with one byte at a time still cannot stretch authentication
+    // past this deadline.
+    tns.set_deadline(Some(tokio::time::Instant::now() + config.handshake_timeout));
 
     // 1. Read CONNECT. A real Oracle listener answers the first CONNECT with a
     // bare RESEND (packet type 11, header only) and reads the CONNECT again
@@ -1061,6 +1127,10 @@ async fn handle_connection(
             .await;
         }
     };
+    // Login complete: the absolute pre-login budget no longer applies —
+    // long-lived sessions are bounded by the idle timeout alone.
+    tns.set_deadline(None);
+
     // 9. Main command loop. Multiple server cursors may be live at once so a
     // JDBC/ODP.NET statement-cache re-execute can name a cursor that still
     // holds SQL (and, while fetching, a streamed result).
@@ -1079,21 +1149,20 @@ async fn handle_connection(
     // OCI caches prepared statements by SQL text and expects the server to
     // report the SAME cursor id for a repeated statement; a fresh id on a
     // re-execute mismatches its cache and it breaks the call. Map SQL -> id.
-    let mut oci_cursor_ids: std::collections::HashMap<String, u16> =
-        std::collections::HashMap::new();
+    let mut oci_cursor_ids: FifoCache<String, u16> = FifoCache::new(config.max_cached_statements);
     let mut oci_next_cursor_id: u16 = if oci_dialect { 3 } else { 1 };
     // OCI `REEXECUTE` (0x04) / `REEXECUTE_AND_FETCH` (0x4e) carry no SQL: the
     // client re-runs a statement it prepared earlier, identified by the request
     // sequence byte it also used on that statement's original `0x5E` Execute.
     // Map that seq -> (SQL, bind datatypes) so a re-execute resolves to the
     // right statement even when another statement ran in between.
-    let mut oci_seq_to_sql: std::collections::HashMap<u8, (String, Vec<u8>)> =
-        std::collections::HashMap::new();
+    let mut oci_seq_to_sql: FifoCache<u8, (String, Vec<u8>)> =
+        FifoCache::new(config.max_cached_statements);
     // Reverse of `oci_cursor_ids`: the SQL + bind datatypes for a server cursor
     // id, so a `0x04` / `0x4e` that names its cursor resolves exactly (the seq
     // byte is unreliable — a re-execute after other calls uses a fresh seq).
-    let mut oci_id_to_sql: std::collections::HashMap<u16, (String, Vec<u8>)> =
-        std::collections::HashMap::new();
+    let mut oci_id_to_sql: FifoCache<u16, (String, Vec<u8>)> =
+        FifoCache::new(config.max_cached_statements);
     // Running total of rows handed to an OCI client for the current cursor
     // (Execute reply + every Fetch since); its end-of-call echoes this.
     let mut oci_rows_sent: u64 = 0;
@@ -1376,15 +1445,15 @@ async fn handle_connection(
                         oci_seq_to_sql
                             .insert(req_seq, (execute.sql.clone(), execute.bind_types.clone()));
                         if oci_dialect || newer_describe_framing {
-                            cursor_id =
-                                *oci_cursor_ids
-                                    .entry(execute.sql.clone())
-                                    .or_insert_with(|| {
-                                        let id = oci_next_cursor_id;
-                                        oci_next_cursor_id =
-                                            oci_next_cursor_id.wrapping_add(1).max(3);
-                                        id
-                                    });
+                            cursor_id = match oci_cursor_ids.get(&execute.sql) {
+                                Some(id) => *id,
+                                None => {
+                                    let id = oci_next_cursor_id;
+                                    oci_next_cursor_id = oci_next_cursor_id.wrapping_add(1).max(3);
+                                    oci_cursor_ids.insert(execute.sql.clone(), id);
+                                    id
+                                }
+                            };
                             oci_id_to_sql.insert(
                                 cursor_id,
                                 (execute.sql.clone(), execute.bind_types.clone()),
@@ -1743,6 +1812,28 @@ async fn handle_connection(
                         // Replace this cursor id only; other open cursors stay live.
                         if let Some(mut old) = cursors.remove(&cursor_id) {
                             old.finish().await;
+                        }
+                        // W1.1 budget: enforce the per-session open-cursor cap
+                        // before touching the backend, as Oracle's OPEN_CURSORS
+                        // does with ORA-01000.
+                        if cursors.len() >= config.max_cursors_per_session {
+                            warn!(
+                                session_id,
+                                cursors = cursors.len(),
+                                "session cursor budget exhausted; rejecting query with ORA-01000"
+                            );
+                            write_error_response(
+                                &mut tns,
+                                oci_dialect,
+                                response_completion,
+                                newer_describe_framing,
+                                1000,
+                                "ORA-01000: maximum open cursors exceeded",
+                                0,
+                                req_seq,
+                            )
+                            .await?;
+                            continue;
                         }
                         // Rows are pulled from the backend incrementally and
                         // delivered via Execute + client-driven Fetch. The first
@@ -2614,5 +2705,39 @@ mod tests {
         let (code, _message, pos) = oracle_error_for_pos(&err);
         assert_eq!(code, 900);
         assert_eq!(pos, 7);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::FifoCache;
+
+    #[test]
+    fn fifo_cache_evicts_oldest_insertion_at_cap() {
+        let mut cache = FifoCache::new(3);
+        cache.insert("a", 1);
+        cache.insert("b", 2);
+        cache.insert("c", 3);
+        cache.insert("d", 4);
+        assert_eq!(cache.get(&"a"), None, "oldest insertion evicted");
+        assert_eq!(cache.get(&"b"), Some(&2));
+        assert_eq!(cache.get(&"d"), Some(&4));
+    }
+
+    #[test]
+    fn fifo_cache_reinsertion_does_not_grow_or_evil_evict() {
+        let mut cache = FifoCache::new(2);
+        cache.insert(1u16, "x");
+        cache.insert(2u16, "y");
+        // Re-inserting an existing key refreshes the value without
+        // consuming budget — repeated re-execute preparation of the same
+        // statement must never evict unrelated entries.
+        cache.insert(1u16, "x2");
+        cache.insert(1u16, "x3");
+        assert_eq!(cache.get(&2), Some(&"y"), "unrelated entry survives");
+        assert_eq!(cache.get(&1), Some(&"x3"));
+        cache.insert(3u16, "z");
+        assert_eq!(cache.get(&1), None, "oldest distinct insertion evicted");
+        assert_eq!(cache.get(&3), Some(&"z"));
     }
 }

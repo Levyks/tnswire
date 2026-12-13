@@ -127,6 +127,11 @@ pub struct TnsStream {
     /// pipelining client already sent its next request. Dispatched in order
     /// before any further socket read.
     pushback: std::collections::VecDeque<Packet>,
+    /// Absolute wall-clock deadline enforced on socket reads while set — the
+    /// pre-login handshake budget (W1.1). Unlike the idle timeout, which a
+    /// slow-drip client resets with every byte, this bounds total time to
+    /// login absolutely. Cleared once authentication completes.
+    deadline: Option<tokio::time::Instant>,
 }
 
 impl TnsStream {
@@ -138,6 +143,7 @@ impl TnsStream {
             oci_client: false,
             incoming: BytesMut::new(),
             pushback: std::collections::VecDeque::new(),
+            deadline: None,
         }
     }
 
@@ -154,6 +160,7 @@ impl TnsStream {
             oci_client: false,
             incoming: BytesMut::new(),
             pushback: std::collections::VecDeque::new(),
+            deadline: None,
         }
     }
 
@@ -184,6 +191,11 @@ impl TnsStream {
         self.idle_timeout = idle_timeout;
     }
 
+    /// Set the absolute pre-login deadline enforced on socket reads (W1.1).
+    pub fn set_deadline(&mut self, deadline: Option<tokio::time::Instant>) {
+        self.deadline = deadline;
+    }
+
     /// Top up the decoder buffer with one socket read. Cancellation-safe:
     /// either the read completes and the bytes are owned by the persistent
     /// buffer, or the future is dropped having consumed nothing. Never reads
@@ -208,19 +220,35 @@ impl TnsStream {
             }
             Ok(())
         };
-        match self.idle_timeout {
-            Some(idle_timeout) => match timeout(idle_timeout, read).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(error.into()),
-                Err(_) => Err(Error::Protocol(format!(
-                    "TNS peer was idle for {} seconds while a packet was incomplete",
-                    idle_timeout.as_secs()
-                ))),
-            },
-            None => {
-                read.await?;
-                Ok(())
+        // Copy the budget fields before constructing the read future: the
+        // inner future mutably borrows the socket/buffer fields, so nothing
+        // else may capture `self`.
+        let idle_timeout = self.idle_timeout;
+        let deadline = self.deadline;
+        let read = async move {
+            match idle_timeout {
+                Some(idle_timeout) => match timeout(idle_timeout, read).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error.into()),
+                    Err(_) => Err(Error::Protocol(format!(
+                        "TNS peer was idle for {} seconds while a packet was incomplete",
+                        idle_timeout.as_secs()
+                    ))),
+                },
+                None => {
+                    read.await?;
+                    Ok(())
+                }
             }
+        };
+        match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, read).await {
+                Ok(result) => result,
+                Err(_) => Err(Error::Protocol(
+                    "TNS handshake did not complete within the configured budget".to_string(),
+                )),
+            },
+            None => read.await,
         }
     }
 

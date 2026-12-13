@@ -437,3 +437,71 @@ async fn stop_accepting_keeps_established_sessions() {
     let report = handle.shutdown(Duration::from_millis(500)).await.unwrap();
     assert_eq!(report.timed_out, 0, "{report}");
 }
+
+/// W1.1: the pre-login handshake budget is absolute — a slow-drip client
+/// that never completes a CONNECT is reaped even though each byte resets
+/// the idle timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_drip_handshake_is_reaped() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let logins = Arc::new(Mutex::new(Vec::new()));
+    let mut creds = Credentials::default();
+    creds.insert("scott", "tiger");
+    let config = ServerConfig {
+        credentials: Arc::new(creds),
+        handshake_timeout: Duration::from_millis(400),
+        // A generous idle timeout: if the reaping were idle-driven it would
+        // never fire inside this test's runtime.
+        idle_timeout: Some(Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let factory = Arc::new(MockFactory { seen, logins });
+    let handle = Server::new(config, factory)
+        .start_with_listener(listener)
+        .await
+        .unwrap();
+    let port = handle.local_addr().port();
+
+    // Drip one byte every 100ms — comfortably inside any idle window, but
+    // past the 400ms handshake budget the server must give up on us.
+    let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut closed_at = None;
+    for i in 0..20u8 {
+        if raw.write_all(&[i]).await.is_err() {
+            closed_at = Some(started.elapsed());
+            break;
+        }
+        // Detect the server closing by probing the write side: a reset
+        // surfaces within a write or two.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Regardless of exactly which write observes the reset, the connection
+    // must be dead well before the drips would have ended (2s total).
+    let probe = tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            match raw.write_all(&[0]).await {
+                Ok(()) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(e) => break e,
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed_at.is_some() || probe.is_ok(),
+        "server must close a never-completing handshake"
+    );
+    if let Some(at) = closed_at {
+        assert!(
+            at < Duration::from_millis(1500),
+            "closure at {at:?} should track the 400ms budget, not the drips"
+        );
+    }
+    let report = handle.shutdown(Duration::from_millis(500)).await.unwrap();
+    assert_eq!(report.timed_out, 0, "{report}");
+}
