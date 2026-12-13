@@ -2388,6 +2388,7 @@ fn log_sql_translation(oracle_sql: &str, pg_sql: &str) {
     }
 }
 
+#[allow(dead_code)] // transitional: used by the bridge's execute path
 pub(crate) fn is_query_for_bridge(sql: &str) -> bool {
     is_query_statement(sql)
 }

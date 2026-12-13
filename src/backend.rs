@@ -292,10 +292,14 @@ use crate::contract::{BackendSession, Input, Reply, Request};
 use std::sync::Arc as BridgeArc;
 
 /// crate-private transitional bridge; not part of the public API.
+/// Constructed by the session-loop conversion (same migration arc); until
+/// that lands it is exercised only by its routing tests.
+#[allow(dead_code)]
 pub(crate) struct LegacyBridge {
     inner: BridgeArc<dyn OracleBackend>,
 }
 
+#[allow(dead_code)]
 impl LegacyBridge {
     pub(crate) fn new(inner: BridgeArc<dyn OracleBackend>) -> Self {
         Self { inner }
@@ -418,8 +422,6 @@ mod bridge_tests {
 
         async fn cancel(&self) {}
     }
-
-    struct VecCursor;
 
     #[async_trait::async_trait]
     impl OracleCursor for QueryResult {
