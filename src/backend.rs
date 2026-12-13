@@ -321,7 +321,9 @@ impl BackendSession for LegacyBridge {
         let rewrite = |sql: &str,
                        values: &[crate::wire::BindValue]|
          -> Result<(String, Vec<crate::wire::BindValue>)> {
-            let bound = crate::wire::bind_parameters(sql, values, style)?;
+            // Legacy fidelity: bind failures surfaced as ORA-01008.
+            let bound = crate::wire::bind_parameters(sql, values, style)
+                .map_err(|e| crate::error::Error::ora(1008, e.to_string()))?;
             Ok((bound.sql, bound.binds))
         };
 
@@ -407,6 +409,15 @@ impl BackendSession for LegacyBridge {
                     .collect();
                 let (rewritten, _) = rewrite(&request.statement.sql, &template)?;
                 let sql = self.inner.translate(&rewritten, &template).await?;
+                // Legacy edge: a batch-shaped frame carrying a query fell
+                // through to the query path with the template values.
+                if crate::server::is_query_for_bridge(&sql) {
+                    let cursor = self
+                        .inner
+                        .open_cursor(&sql, &template, request.describe)
+                        .await?;
+                    return Ok(Reply::Rows(cursor));
+                }
                 let total = if crate::server::is_ddl_for_bridge(&sql) {
                     // DDL batches ran per row in the legacy loop, stopping at
                     // the first failure with prior rows applied.

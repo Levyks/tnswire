@@ -14,9 +14,7 @@ use crate::backend::{
 use crate::credentials::CredentialSource;
 use crate::error::{Error, Result};
 use crate::tns::{Packet, PacketType, SduMode, TnsStream, build_accept_response};
-use crate::wire::{
-    self, BindValue, build_dml_response, build_error_response, build_error_response_at,
-};
+use crate::wire::{self, build_dml_response, build_error_response, build_error_response_at};
 
 /// Co-operative cancellation token handed to one wire session. Signalling
 /// it asks the session's async work to stop at the next yield point; the
@@ -1187,12 +1185,21 @@ async fn handle_connection(
     // long-lived sessions are bounded by the idle timeout alone.
     tns.set_deadline(None);
 
+    // W2: the session loop drives the typed session contract. Legacy
+    // backends are adapted through the crate-private transitional bridge,
+    // deleted together with `OracleBackend` once every consumer migrates.
+    let session: std::sync::Arc<dyn crate::contract::BackendSession> =
+        std::sync::Arc::new(crate::backend::LegacyBridge::new(backend));
+    // Statement metadata is scanned once per distinct text and reused on
+    // reexecute; the cache is bounded per W1.1.
+    let mut statements: FifoCache<String, std::sync::Arc<crate::contract::Statement>> =
+        FifoCache::new(config.max_cached_statements);
+
     // 9. Main command loop. Multiple server cursors may be live at once so a
     // JDBC/ODP.NET statement-cache re-execute can name a cursor that still
     // holds SQL (and, while fetching, a streamed result).
     let mut cursors: std::collections::HashMap<u16, Box<dyn OracleCursor>> =
         std::collections::HashMap::new();
-    let bind_style = backend.bind_style();
     // The Oracle SQL text + bind datatype list of the statement last prepared on
     // this session's cursor. `REEXECUTE` / `REEXECUTE_AND_FETCH` re-run it
     // without re-sending either, so the server has to remember them.
@@ -1231,7 +1238,7 @@ async fn handle_connection(
     // "no more rows".
     let mut closed_by_commit: std::collections::HashSet<u16> = std::collections::HashSet::new();
     loop {
-        if backend.session_lost() {
+        if session.session_lost() {
             warn!("backend session lost with uncommitted work; closing the client connection");
             break;
         }
@@ -1527,153 +1534,28 @@ async fn handle_connection(
                     // python-oracledb thin) hand the returned values back as OUT
                     // bind data. Other drivers frame OUT binds differently, so
                     // they get an "unimplemented" error rather than a silent drop.
-                    if let Some(ri) = wire::split_returning_into(&execute.sql) {
-                        if !(response_completion && !newer_describe_framing) {
-                            write_error_response(
-                                &mut tns,
-                                oci_dialect,
-                                response_completion,
-                                newer_describe_framing,
-                                3001,
-                                "RETURNING ... INTO bind is not supported for this driver",
-                                0,
-                                req_seq,
-                            )
-                            .await?;
-                            continue;
-                        }
-                        let bound = match wire::bind_parameters(
-                            &ri.sql_without_into,
-                            &execute.binds,
-                            bind_style,
-                        ) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                write_error_response(
-                                    &mut tns,
-                                    oci_dialect,
-                                    response_completion,
-                                    newer_describe_framing,
-                                    1008,
-                                    &e.to_string(),
-                                    0,
-                                    req_seq,
-                                )
-                                .await?;
-                                continue;
-                            }
-                        };
-                        let pg_sql = match backend.translate(&bound.sql, &bound.binds).await {
-                            Ok(s) => s,
-                            Err(e) => {
-                                write_error_response(
-                                    &mut tns,
-                                    oci_dialect,
-                                    response_completion,
-                                    newer_describe_framing,
-                                    900,
-                                    &e.to_string(),
-                                    0,
-                                    req_seq,
-                                )
-                                .await?;
-                                continue;
-                            }
-                        };
-                        log_sql_translation(&bound.sql, &pg_sql);
-                        let input_bind_count = execute
-                            .bind_types
-                            .len()
-                            .checked_sub(ri.out_bind_count)
-                            .unwrap_or(bound.binds.len());
-                        match race_break(
+                    // W2 typed dispatch: the wire decodes Oracle frame
+                    // metadata and input shapes; the backend decides
+                    // execution kinds and reports them typed. No
+                    // statement-text dispatch remains in this loop.
+                    //
+                    // `RETURNING … INTO :out` framing is decode-side: only
+                    // python-oracledb thin frames OUT binds this way, so
+                    // other drivers get the explicit error rather than a
+                    // silent drop — exactly the legacy gate.
+                    let returning = wire::split_returning_into(&execute.sql);
+                    if returning.is_some() && !(response_completion && !newer_describe_framing) {
+                        write_error_response(
                             &mut tns,
-                            backend.as_ref(),
-                            backend.execute_returning(&pg_sql, &bound.binds),
+                            oci_dialect,
+                            response_completion,
+                            newer_describe_framing,
+                            3001,
+                            "RETURNING ... INTO bind is not supported for this driver",
+                            0,
+                            req_seq,
                         )
-                        .await?
-                        {
-                            Ok((rows, per_col)) => {
-                                if let Err(e) = autocommit_after(backend.as_ref(), autocommit).await
-                                {
-                                    let (code, message, error_pos) = oracle_error_for_pos(&e);
-                                    write_error_response(
-                                        &mut tns,
-                                        oci_dialect,
-                                        response_completion,
-                                        newer_describe_framing,
-                                        code,
-                                        &message,
-                                        error_pos,
-                                        req_seq,
-                                    )
-                                    .await?;
-                                    continue;
-                                }
-                                let resp = wire::build_returning_response(
-                                    input_bind_count,
-                                    &per_col,
-                                    rows,
-                                );
-                                tns.write_packet(PacketType::Data, &resp).await?;
-                            }
-                            Err(e) => {
-                                warn!("RETURNING error: {}", e);
-                                let (code, message, error_pos) = oracle_error_for_pos(&e);
-                                write_error_response(
-                                    &mut tns,
-                                    oci_dialect,
-                                    response_completion,
-                                    newer_describe_framing,
-                                    code,
-                                    &message,
-                                    error_pos,
-                                    req_seq,
-                                )
-                                .await?;
-                            }
-                        }
-                        continue;
-                    }
-
-                    if let Some(result) = backend.session_statement(&execute.sql).await {
-                        let result = match result {
-                            Ok(n) => autocommit_after(backend.as_ref(), autocommit)
-                                .await
-                                .map(|()| n),
-                            err => err,
-                        };
-                        match result {
-                            Ok(n) => {
-                                let resp = if oci_dialect {
-                                    wire::build_dml_response_oci(
-                                        n,
-                                        cursor_id,
-                                        req_seq,
-                                        wire::DmlKind::of(&execute.sql),
-                                    )
-                                } else if newer_describe_framing {
-                                    wire::build_dml_response_jdbc(n, req_seq)
-                                } else {
-                                    build_dml_response(n)
-                                };
-                                tns.write_packet(PacketType::Data, &resp).await?;
-                            }
-                            Err(e) => {
-                                let (code, message, error_pos) = oracle_error_for_pos(&e);
-                                write_error_response(
-                                    &mut tns,
-                                    oci_dialect,
-                                    response_completion,
-                                    newer_describe_framing,
-                                    code,
-                                    &message,
-                                    error_pos,
-                                    req_seq,
-                                )
-                                .await?;
-                            }
-                        }
+                        .await?;
                         continue;
                     }
                     if let Some((ora, detail)) = crate::ttc::reject_unsupported_sql(&execute.sql) {
@@ -1690,303 +1572,121 @@ async fn handle_connection(
                         .await?;
                         continue;
                     }
-                    // For a batch, translate with a template row that has each
-                    // column's first non-NULL value, so a NULL in the first row
-                    // does not fix the wrong placeholder type for later rows
-                    // (e.g. binary data through a character cast).
-                    let template: Vec<BindValue> = if execute.bind_rows.len() > 1 {
-                        (0..execute
-                            .binds
-                            .len()
-                            .max(execute.bind_rows.first().map_or(0, Vec::len)))
-                            .map(|c| {
-                                execute
-                                    .bind_rows
-                                    .iter()
-                                    .filter_map(|r| r.get(c))
-                                    .find(|v| !matches!(v, BindValue::Null))
-                                    .cloned()
-                                    .unwrap_or(BindValue::Null)
-                            })
-                            .collect()
-                    } else {
-                        execute.binds.clone()
-                    };
-                    let bound = match wire::bind_parameters(&execute.sql, &template, bind_style) {
-                        Ok(bound) => bound,
-                        Err(e) => {
-                            write_error_response(
-                                &mut tns,
-                                oci_dialect,
-                                response_completion,
-                                newer_describe_framing,
-                                1008,
-                                &e.to_string(),
-                                0,
-                                req_seq,
-                            )
-                            .await?;
-                            continue;
-                        }
-                    };
                     debug!(bind_count = execute.binds.len(), "executing statement");
-
-                    // Translate Oracle-specific structural syntax before executing it.
-                    let pg_sql = match backend.translate(&bound.sql, &bound.binds).await {
-                        Ok(sql) => sql,
-                        Err(e) => {
-                            write_error_response(
-                                &mut tns,
-                                oci_dialect,
-                                response_completion,
-                                newer_describe_framing,
-                                900,
-                                &e.to_string(),
-                                0,
-                                req_seq,
-                            )
-                            .await?;
-                            continue;
-                        }
-                    };
-                    log_sql_translation(&bound.sql, &pg_sql);
                     if std::env::var("TNSWIRE_OCI_DEBUG").is_ok() {
                         eprintln!(
-                            "OCI-DEBUG exec func=0x{:02x} seq=0x{:02x} is_query={} is_ddl={} sql={:?} raw[0..24]={:02x?}",
+                            "OCI-DEBUG exec func=0x{:02x} seq=0x{:02x} sql={:?} raw[0..24]={:02x?}",
                             func_code,
                             req_seq,
-                            is_query_statement(&pg_sql),
-                            is_ddl_statement(&pg_sql),
-                            pg_sql.chars().take(50).collect::<String>(),
+                            execute.sql.chars().take(50).collect::<String>(),
                             &payload[..payload.len().min(48)],
                         );
                     }
-                    // Array bind / batch DML (`executemany`, JDBC batch): one SQL,
-                    // many value rows. Run each row against the same statement and
-                    // report the summed row count, matching Oracle's batch execute.
-                    if execute.num_iters > 1
-                        && execute.bind_rows.len() > 1
-                        && !is_query_statement(&pg_sql)
-                    {
-                        let is_ddl = is_ddl_statement(&pg_sql);
-                        let mut total: u64 = 0;
-                        let mut failed: Option<Error> = None;
-                        let mut row_binds = Vec::with_capacity(execute.bind_rows.len());
-                        for row in &execute.bind_rows {
-                            match wire::bind_parameters(&execute.sql, row, bind_style) {
-                                Ok(b) => row_binds.push(b.binds),
-                                Err(e) => {
-                                    failed = Some(e);
-                                    break;
-                                }
-                            }
+
+                    // Statement metadata is scanned once per distinct text
+                    // and reused across reexecutes of the same text.
+                    let statement = match statements.get(&execute.sql) {
+                        Some(scanned) => scanned.clone(),
+                        None => {
+                            let scanned = std::sync::Arc::new(crate::contract::Statement::new(
+                                execute.sql.clone(),
+                            ));
+                            statements.insert(execute.sql.clone(), scanned.clone());
+                            scanned
                         }
-                        if !is_ddl && failed.is_none() {
-                            match race_break(
-                                &mut tns,
-                                backend.as_ref(),
-                                backend.execute_batch(&pg_sql, &row_binds),
-                            )
-                            .await?
-                            {
-                                Ok(n) => total = n,
-                                Err(e) => failed = Some(e),
+                    };
+                    // Array bind / batch DML (`executemany`, JDBC batch): one
+                    // SQL, many value rows. Input values are client-order,
+                    // which is slot order for every well-formed driver shape.
+                    let is_batch = execute.num_iters > 1 && execute.bind_rows.len() > 1;
+                    let cancel = crate::contract::CancelToken::new();
+                    cancel.arm();
+                    let request = crate::contract::Request {
+                        statement: statement.as_ref(),
+                        input: if is_batch {
+                            crate::contract::Input::Batch(&execute.bind_rows)
+                        } else {
+                            crate::contract::Input::Single(&execute.binds)
+                        },
+                        describe: DescribeCaps::for_client(
+                            response_completion,
+                            newer_describe_framing,
+                            oci_dialect,
+                            na_without_version_list,
+                        ),
+                        cancel,
+                        auto_commit: autocommit,
+                    };
+                    let outcome =
+                        race_break(&mut tns, session.as_ref(), session.execute(request)).await?;
+                    match outcome {
+                        Ok(crate::contract::Reply::Rows(mut cur)) => {
+                            // Replace this cursor id only; other open cursors
+                            // stay live. The cursor already exists — for lazy
+                            // cursors raising ORA-01000 here is
+                            // indistinguishable from raising it before open,
+                            // since no row has been pulled yet.
+                            if let Some(mut old) = cursors.remove(&cursor_id) {
+                                old.finish().await;
                             }
-                            row_binds.clear();
-                        }
-                        for row in execute.bind_rows.iter().take(row_binds.len()) {
-                            let row_bound =
-                                match wire::bind_parameters(&execute.sql, row, bind_style) {
-                                    Ok(b) => b,
-                                    Err(e) => {
-                                        failed = Some(e);
-                                        break;
-                                    }
-                                };
-                            let res = if is_ddl {
-                                backend.execute_ddl(&pg_sql, &row_bound.binds).await
-                            } else {
-                                race_break(
-                                    &mut tns,
-                                    backend.as_ref(),
-                                    backend.execute_simple(&pg_sql, &row_bound.binds),
-                                )
-                                .await?
-                            };
-                            match res {
-                                Ok(n) => total += n,
-                                Err(e) => {
-                                    failed = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                        let failed = match failed {
-                            None => autocommit_after(backend.as_ref(), autocommit).await.err(),
-                            some => some,
-                        };
-                        match failed {
-                            None => {
-                                let resp = if oci_dialect && func_code == 0x04 {
-                                    // Array REEXECUTE: the compact ack, as for one row.
-                                    wire::build_reexecute_response_oci(total, req_seq)
-                                } else if oci_dialect && is_ddl {
-                                    wire::build_ddl_response_oci(cursor_id, req_seq)
-                                } else if oci_dialect {
-                                    wire::build_dml_response_oci(
-                                        total,
-                                        cursor_id,
-                                        req_seq,
-                                        wire::DmlKind::of(&pg_sql),
-                                    )
-                                } else if newer_describe_framing {
-                                    wire::build_dml_response_jdbc(total, req_seq)
-                                } else {
-                                    build_dml_response(total)
-                                };
-                                tns.write_packet(PacketType::Data, &resp).await?;
-                            }
-                            Some(e) => {
-                                warn_backend_error(session_id, "batch-dml", &pg_sql, &e);
-                                let (code, message, error_pos) = oracle_error_for_pos(&e);
+                            if cursors.len() >= config.max_cursors_per_session {
+                                cur.finish().await;
+                                warn!(
+                                    session_id,
+                                    cursors = cursors.len(),
+                                    "session cursor budget exhausted; rejecting query with ORA-01000"
+                                );
                                 write_error_response(
                                     &mut tns,
                                     oci_dialect,
                                     response_completion,
                                     newer_describe_framing,
-                                    code,
-                                    &message,
-                                    error_pos,
+                                    1000,
+                                    "ORA-01000: maximum open cursors exceeded",
+                                    0,
                                     req_seq,
                                 )
                                 .await?;
+                                continue;
                             }
-                        }
-                        continue;
-                    }
-                    if is_query_statement(&pg_sql) {
-                        // Replace this cursor id only; other open cursors stay live.
-                        if let Some(mut old) = cursors.remove(&cursor_id) {
-                            old.finish().await;
-                        }
-                        // W1.1 budget: enforce the per-session open-cursor cap
-                        // before touching the backend, as Oracle's OPEN_CURSORS
-                        // does with ORA-01000.
-                        if cursors.len() >= config.max_cursors_per_session {
-                            warn!(
-                                session_id,
-                                cursors = cursors.len(),
-                                "session cursor budget exhausted; rejecting query with ORA-01000"
-                            );
-                            write_error_response(
+                            // Rows are pulled from the backend incrementally
+                            // and delivered via Execute + client-driven Fetch.
+                            // The first batch honors the client's
+                            // prefetch/array size.
+                            let batch = if oci_dialect {
+                                // OCI's row buffer is sized to its prefetch
+                                // count (2 by default); it reads exactly that
+                                // many from the Execute reply and pulls the
+                                // rest with Fetch.
+                                2
+                            } else if execute.prefetch == 0 {
+                                100
+                            } else {
+                                (execute.prefetch as usize).min(50_000)
+                            };
+                            match race_break(
                                 &mut tns,
-                                oci_dialect,
-                                response_completion,
-                                newer_describe_framing,
-                                1000,
-                                "ORA-01000: maximum open cursors exceeded",
-                                0,
-                                req_seq,
-                            )
-                            .await?;
-                            continue;
-                        }
-                        // Rows are pulled from the backend incrementally and
-                        // delivered via Execute + client-driven Fetch. The first
-                        // batch honors the client's prefetch/array size.
-                        let batch = if oci_dialect {
-                            // OCI's row buffer is sized to its prefetch count (2
-                            // by default); it reads exactly that many from the
-                            // Execute reply and pulls the rest with Fetch.
-                            2
-                        } else if execute.prefetch == 0 {
-                            100
-                        } else {
-                            (execute.prefetch as usize).min(50_000)
-                        };
-                        let opened = race_break(
-                            &mut tns,
-                            backend.as_ref(),
-                            backend.open_cursor(
-                                &pg_sql,
-                                &bound.binds,
-                                DescribeCaps::for_client(
-                                    response_completion,
-                                    newer_describe_framing,
-                                    oci_dialect,
-                                    na_without_version_list,
+                                session.as_ref(),
+                                pull_batch_capped(
+                                    cur.as_mut(),
+                                    batch,
+                                    config.max_pending_output_bytes,
                                 ),
-                            ),
-                        )
-                        .await?;
-                        match opened {
-                            Ok(mut cur) => {
-                                match race_break(
-                                    &mut tns,
-                                    backend.as_ref(),
-                                    pull_batch_capped(
-                                        cur.as_mut(),
-                                        batch,
-                                        config.max_pending_output_bytes,
-                                    ),
-                                )
-                                .await?
-                                {
-                                    Ok(rows) => {
-                                        let more = !cur.is_exhausted();
-                                        if autocommit
-                                            && (!more || backend.cursors_survive_commit())
-                                            && let Err(e) =
-                                                autocommit_after(backend.as_ref(), true).await
-                                        {
-                                            cur.finish().await;
-                                            let (code, message, error_pos) =
-                                                oracle_error_for_pos(&e);
-                                            write_error_response(
-                                                &mut tns,
-                                                oci_dialect,
-                                                response_completion,
-                                                newer_describe_framing,
-                                                code,
-                                                &message,
-                                                error_pos,
-                                                req_seq,
-                                            )
-                                            .await?;
-                                            continue;
-                                        }
-                                        oci_rows_sent = rows.len() as u64;
-                                        let response = if oci_dialect {
-                                            // 0x4e REEXECUTE_AND_FETCH omits the
-                                            // leading DESCRIBE_INFO.
-                                            wire::build_query_response_oci_ex(
-                                                cur.columns(),
-                                                &rows,
-                                                cursor_id,
-                                                more,
-                                                func_code == 0x5E,
-                                            )
-                                        } else {
-                                            wire::build_query_response_ex(
-                                                cur.columns(),
-                                                &rows,
-                                                cursor_id,
-                                                more,
-                                                response_completion,
-                                                newer_describe_framing,
-                                                req_seq,
-                                                na_without_version_list,
-                                            )
-                                        };
-                                        tns.write_packet(PacketType::Data, &response).await?;
-                                        if more {
-                                            cursors.insert(cursor_id, cur);
-                                        } else {
-                                            cur.finish().await;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        warn_backend_error(session_id, "query", &pg_sql, &e);
+                            )
+                            .await?
+                            {
+                                Ok(rows) => {
+                                    let more = !cur.is_exhausted();
+                                    // W2: query autocommit stays wire-side
+                                    // because only the wire can sequence it
+                                    // with cursor state — exactly the legacy
+                                    // condition. Mutation autocommit is the
+                                    // backend's, inside the typed execute.
+                                    if autocommit
+                                        && (!more || session.cursors_survive_commit())
+                                        && let Err(e) = session.commit().await
+                                    {
+                                        cur.finish().await;
                                         let (code, message, error_pos) = oracle_error_for_pos(&e);
                                         write_error_response(
                                             &mut tns,
@@ -1999,80 +1699,109 @@ async fn handle_connection(
                                             req_seq,
                                         )
                                         .await?;
+                                        continue;
+                                    }
+                                    oci_rows_sent = rows.len() as u64;
+                                    let response = if oci_dialect {
+                                        // 0x4e REEXECUTE_AND_FETCH omits the
+                                        // leading DESCRIBE_INFO.
+                                        wire::build_query_response_oci_ex(
+                                            cur.columns(),
+                                            &rows,
+                                            cursor_id,
+                                            more,
+                                            func_code == 0x5E,
+                                        )
+                                    } else {
+                                        wire::build_query_response_ex(
+                                            cur.columns(),
+                                            &rows,
+                                            cursor_id,
+                                            more,
+                                            response_completion,
+                                            newer_describe_framing,
+                                            req_seq,
+                                            na_without_version_list,
+                                        )
+                                    };
+                                    tns.write_packet(PacketType::Data, &response).await?;
+                                    if more {
+                                        cursors.insert(cursor_id, cur);
+                                    } else {
+                                        cur.finish().await;
                                     }
                                 }
-                            }
-                            Err(e) => {
-                                warn_backend_error(session_id, "query", &pg_sql, &e);
-                                let (code, message, error_pos) = oracle_error_for_pos(&e);
-                                write_error_response(
-                                    &mut tns,
-                                    oci_dialect,
-                                    response_completion,
-                                    newer_describe_framing,
-                                    code,
-                                    &message,
-                                    error_pos,
-                                    req_seq,
-                                )
-                                .await?;
+                                Err(e) => {
+                                    warn_backend_error(session_id, "query", &execute.sql, &e);
+                                    let (code, message, error_pos) = oracle_error_for_pos(&e);
+                                    write_error_response(
+                                        &mut tns,
+                                        oci_dialect,
+                                        response_completion,
+                                        newer_describe_framing,
+                                        code,
+                                        &message,
+                                        error_pos,
+                                        req_seq,
+                                    )
+                                    .await?;
+                                }
                             }
                         }
-                    } else {
-                        let result = if is_ddl_statement(&pg_sql) {
-                            backend.execute_ddl(&pg_sql, &bound.binds).await
-                        } else {
-                            race_break(
-                                &mut tns,
-                                backend.as_ref(),
-                                backend.execute_simple(&pg_sql, &bound.binds),
-                            )
-                            .await?
-                        };
-                        let result = match result {
-                            Ok(n) => autocommit_after(backend.as_ref(), autocommit)
-                                .await
-                                .map(|()| n),
-                            err => err,
-                        };
-                        match result {
-                            Ok(rows_affected) => {
-                                let resp = if oci_dialect && func_code == 0x04 {
-                                    // REEXECUTE of a cached statement: the client
-                                    // expects the compact end-of-call ack, not a
-                                    // fresh row-header / describe frame.
-                                    wire::build_reexecute_response_oci(rows_affected, req_seq)
-                                } else if oci_dialect && is_ddl_statement(&pg_sql) {
-                                    wire::build_ddl_response_oci(cursor_id, req_seq)
-                                } else if oci_dialect {
-                                    wire::build_dml_response_oci(
-                                        rows_affected,
-                                        cursor_id,
-                                        req_seq,
-                                        wire::DmlKind::of(&pg_sql),
-                                    )
-                                } else if newer_describe_framing {
-                                    wire::build_dml_response_jdbc(rows_affected, req_seq)
-                                } else {
-                                    build_dml_response(rows_affected)
-                                };
-                                tns.write_packet(PacketType::Data, &resp).await?;
-                            }
-                            Err(e) => {
-                                warn_backend_error(session_id, "dml", &pg_sql, &e);
-                                let (code, message, error_pos) = oracle_error_for_pos(&e);
-                                write_error_response(
-                                    &mut tns,
-                                    oci_dialect,
-                                    response_completion,
-                                    newer_describe_framing,
-                                    code,
-                                    &message,
-                                    error_pos,
+                        Ok(crate::contract::Reply::Affected(rows_affected)) => {
+                            // DDL-ness and the DML subtype are wire-framing
+                            // metadata for the OCI end-of-call shape, decoded
+                            // from the original Oracle text — never execution
+                            // dispatch.
+                            let is_ddl = is_ddl_statement(&execute.sql);
+                            let resp = if oci_dialect && func_code == 0x04 {
+                                // REEXECUTE of a cached statement: the client
+                                // expects the compact end-of-call ack, not a
+                                // fresh row-header / describe frame.
+                                wire::build_reexecute_response_oci(rows_affected, req_seq)
+                            } else if oci_dialect && is_ddl {
+                                wire::build_ddl_response_oci(cursor_id, req_seq)
+                            } else if oci_dialect {
+                                wire::build_dml_response_oci(
+                                    rows_affected,
+                                    cursor_id,
                                     req_seq,
+                                    wire::DmlKind::of(&execute.sql),
                                 )
-                                .await?;
-                            }
+                            } else if newer_describe_framing {
+                                wire::build_dml_response_jdbc(rows_affected, req_seq)
+                            } else {
+                                build_dml_response(rows_affected)
+                            };
+                            tns.write_packet(PacketType::Data, &resp).await?;
+                        }
+                        Ok(crate::contract::Reply::Returning { affected, by_row }) => {
+                            let input_bind_count =
+                                returning.as_ref().map_or(execute.binds.len(), |ri| {
+                                    execute
+                                        .bind_types
+                                        .len()
+                                        .checked_sub(ri.out_bind_count)
+                                        .unwrap_or(execute.binds.len())
+                                });
+                            let resp =
+                                wire::build_returning_response(input_bind_count, &by_row, affected);
+                            tns.write_packet(PacketType::Data, &resp).await?;
+                        }
+                        Err(e) => {
+                            warn_backend_error(session_id, "execute", &execute.sql, &e);
+                            let (code, message, error_pos) = oracle_error_for_pos(&e);
+                            write_error_response(
+                                &mut tns,
+                                oci_dialect,
+                                response_completion,
+                                newer_describe_framing,
+                                code,
+                                &message,
+                                error_pos,
+                                req_seq,
+                            )
+                            .await?;
                         }
                     }
                 } else if msg_type == 0x03 && func_code == 0x05 {
@@ -2092,7 +1821,7 @@ async fn handle_connection(
                         Some(cur) => {
                             match race_break(
                                 &mut tns,
-                                backend.as_ref(),
+                                session.as_ref(),
                                 pull_batch_capped(
                                     cur.as_mut(),
                                     batch,
@@ -2194,7 +1923,7 @@ async fn handle_connection(
                     // W1.3: the commit outcome is propagated whenever a reply
                     // is still possible — the client must not believe its work
                     // committed when it did not.
-                    if let Err(e) = backend.commit().await {
+                    if let Err(e) = session.commit().await {
                         warn!("commit on logoff failed: {}", e);
                         let (code, message, error_pos) = oracle_error_for_pos(&e);
                         let _ = write_error_response(
@@ -2226,16 +1955,16 @@ async fn handle_connection(
                 } else if msg_type == 0x03 && matches!(func_code, 0x0e | 0x0f) {
                     // COMMIT (14) / ROLLBACK (15): thin drivers issue these as
                     // their own TTC function, not as an Execute.
-                    if !backend.cursors_survive_commit() {
+                    if !session.cursors_survive_commit() {
                         for (id, mut cur) in cursors.drain() {
                             cur.finish().await;
                             closed_by_commit.insert(id);
                         }
                     }
                     let done = if func_code == 0x0e {
-                        backend.commit().await
+                        session.commit().await
                     } else {
-                        backend.rollback().await
+                        session.rollback().await
                     };
                     match done {
                         Ok(()) => {
@@ -2377,17 +2106,6 @@ fn warn_backend_error(session_id: u64, operation: &str, translated_sql: &str, er
     );
 }
 
-/// When `TNSWIRE_LOG_SQL` is set, print every SQL statement handed to the
-/// backend (post bind-substitution, post-translation) to stderr.
-fn log_sql_translation(oracle_sql: &str, pg_sql: &str) {
-    if std::env::var_os("TNSWIRE_LOG_SQL").is_some() {
-        let o = oracle_sql.split_whitespace().collect::<Vec<_>>().join(" ");
-        let p = pg_sql.split_whitespace().collect::<Vec<_>>().join(" ");
-        eprintln!("TNSWIRE_SQL  IN : {o}");
-        eprintln!("TNSWIRE_SQL  OUT: {p}");
-    }
-}
-
 #[allow(dead_code)] // transitional: used by the bridge's execute path
 pub(crate) fn is_query_for_bridge(sql: &str) -> bool {
     is_query_statement(sql)
@@ -2427,16 +2145,6 @@ fn is_query_statement(sql: &str) -> bool {
     false
 }
 
-/// Commit after a successful Execute when the client asked for it
-/// (autocommit). A failing commit is what the client then sees.
-async fn autocommit_after(backend: &dyn OracleBackend, wanted: bool) -> Result<()> {
-    if wanted {
-        backend.commit().await
-    } else {
-        Ok(())
-    }
-}
-
 async fn backend_connect_error(
     tns: &mut TnsStream,
     error: Error,
@@ -2467,7 +2175,7 @@ async fn backend_connect_error(
 /// and should tear the session down.
 async fn race_break<T>(
     tns: &mut TnsStream,
-    backend: &dyn OracleBackend,
+    session: &dyn crate::contract::BackendSession,
     fut: impl std::future::Future<Output = T>,
 ) -> Result<T> {
     tokio::pin!(fut);
@@ -2476,7 +2184,7 @@ async fn race_break<T>(
     // the next statement dispatch observes them exactly as if they had
     // arrived after the response.
     let mut buffered: Vec<Packet> = Vec::new();
-    let result = race_break_inner(tns, backend, &mut buffered, &mut fut).await;
+    let result = race_break_inner(tns, session, &mut buffered, &mut fut).await;
     for packet in buffered.into_iter().rev() {
         tns.unread_packet(packet);
     }
@@ -2485,7 +2193,7 @@ async fn race_break<T>(
 
 async fn race_break_inner<T>(
     tns: &mut TnsStream,
-    backend: &dyn OracleBackend,
+    session: &dyn crate::contract::BackendSession,
     buffered: &mut Vec<Packet>,
     fut: &mut std::pin::Pin<&mut impl std::future::Future<Output = T>>,
 ) -> Result<T> {
@@ -2496,7 +2204,7 @@ async fn race_break_inner<T>(
             pkt = tns.read_packet() => match pkt {
                 Ok(p) if p.packet_type == PacketType::Marker => {
                     warn!("client break received; cancelling backend statement");
-                    backend.cancel().await;
+                    session.cancel().await;
                     tns.write_packet(PacketType::Marker, &[0x02, 0x00, 0x02]).await?;
                 }
                 Ok(p) => {
