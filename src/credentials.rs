@@ -32,20 +32,42 @@ pub trait CredentialSource: Send + Sync {
     /// login with ORA-01017. Lookup should treat the username
     /// case-insensitively (Oracle folds unquoted usernames).
     fn password_for(&self, user: &str) -> Option<String>;
+
+    /// Whether this source accepts a single shared password for every user —
+    /// a development convenience that must never be reachable from outside
+    /// loopback (W1.3). Default `false`: exotic sources opt in explicitly.
+    fn is_development_fallback(&self) -> bool {
+        false
+    }
 }
 
 impl CredentialSource for Credentials {
     fn password_for(&self, user: &str) -> Option<String> {
         Credentials::password_for(self, user).map(str::to_owned)
     }
+
+    fn is_development_fallback(&self) -> bool {
+        self.fallback.is_some()
+    }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Credentials {
     users: HashMap<String, String>,
     /// Applied to any user not named in `users`. `None` => unknown users are
     /// rejected.
     fallback: Option<String>,
+}
+
+impl std::fmt::Debug for Credentials {
+    /// W1.3: a credential store never prints secrets — user names and the
+    /// presence/shape of entries only.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("users", &self.users.keys().collect::<Vec<_>>())
+            .field("fallback", &self.fallback.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Credentials {

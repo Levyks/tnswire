@@ -324,6 +324,15 @@ impl Server {
     /// builds the TLS acceptor before reporting ready.
     pub async fn start_with_listener(self, listener: TcpListener) -> Result<ServerHandle> {
         let local_addr = listener.local_addr()?;
+        // W1.3: a development fallback credential — one shared password for
+        // every user — is convenient exactly as long as it cannot be reached
+        // from the network. Refuse to serve it on a wildcard or non-loopback
+        // bind rather than trusting deployments to notice.
+        if self.config.credentials.is_development_fallback() && !local_addr.ip().is_loopback() {
+            return Err(Error::Protocol(format!(
+                "development fallback credentials are refused on non-loopback bind {local_addr};                  configure per-user credentials or bind to loopback"
+            )));
+        }
         info!("tnswire server listening on {}", local_addr);
         match self.config.idle_timeout {
             Some(d) => info!("idle client reaping after {}s", d.as_secs()),

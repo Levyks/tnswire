@@ -505,3 +505,56 @@ async fn slow_drip_handshake_is_reaped() {
     let report = handle.shutdown(Duration::from_millis(500)).await.unwrap();
     assert_eq!(report.timed_out, 0, "{report}");
 }
+
+/// W1.3: development fallback credentials are refused on non-loopback
+/// (including wildcard) binds and accepted on loopback.
+#[tokio::test]
+async fn fallback_credentials_refused_off_loopback() {
+    use std::time::Duration;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let logins = Arc::new(Mutex::new(Vec::new()));
+
+    // Wildcard bind + fallback: must fail before serving anything.
+    let config = ServerConfig {
+        credentials: Arc::new(Credentials::with_fallback("dev")),
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let factory = Arc::new(MockFactory { seen, logins });
+    let outcome = Server::new(config, factory)
+        .start_with_listener(listener)
+        .await;
+    assert!(outcome.is_err(), "wildcard + fallback must be refused");
+
+    // Loopback + fallback: the sanctioned development shape, must serve.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let logins = Arc::new(Mutex::new(Vec::new()));
+    let config = ServerConfig {
+        credentials: Arc::new(Credentials::with_fallback("tiger")),
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let factory = Arc::new(MockFactory { seen, logins });
+    let handle = Server::new(config, factory)
+        .start_with_listener(listener)
+        .await
+        .unwrap();
+    let conn = connect(handle.local_addr().port(), "scott", "tiger")
+        .await
+        .unwrap();
+    let rows = conn.query("SELECT 1 FROM DUAL", &[]).await.unwrap();
+    assert_eq!(rows.rows.len(), 1);
+    let report = handle.shutdown(Duration::from_millis(500)).await.unwrap();
+    assert_eq!(report.timed_out, 0, "{report}");
+}
+
+/// W1.3: credential and login Debug output never prints secrets.
+#[test]
+fn debug_output_redacts_secrets() {
+    let mut creds = Credentials::with_fallback("supersecret");
+    creds.insert("scott", "tigerpw");
+    let rendered = format!("{creds:?}");
+    assert!(!rendered.contains("supersecret"), "{rendered}");
+    assert!(!rendered.contains("tigerpw"), "{rendered}");
+    assert!(rendered.contains("scott"), "{rendered}");
+}

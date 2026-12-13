@@ -25,7 +25,7 @@ pub use crate::wire::{BindStyle, BindValue, BoundSql, ColumnMeta};
 /// the wire, but the server holds the cleartext-equivalent password locally
 /// (see [`crate::credentials`]) and has verified the client's proof against
 /// it, so `password` here is safe to use for opening the backend connection.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LoginContext {
     /// The Oracle username the client logged in with.
     pub username: String,
@@ -43,6 +43,19 @@ pub struct LoginContext {
     /// describe-fidelity caps are already digested into [`DescribeCaps`] and
     /// passed to [`OracleBackend::open_cursor`].
     pub profile: WireProfile,
+}
+
+impl std::fmt::Debug for LoginContext {
+    /// W1.3: never print the verified password or any user-supplied secret.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginContext")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("peer_addr", &self.peer_addr)
+            .field("oracle_version", &self.oracle_version)
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Factory boundary invoked once per connection, after successful
