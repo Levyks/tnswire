@@ -96,6 +96,7 @@ pub mod encode;
 pub mod error;
 pub mod profile;
 pub mod server;
+#[cfg(feature = "tcps")]
 pub mod tls;
 pub mod tns;
 pub mod ttc;

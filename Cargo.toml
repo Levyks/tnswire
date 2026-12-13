@@ -21,9 +21,15 @@ hex = "0.4"
 rand = "0.8"
 chrono = "0.4"
 socket2 = "0.6"
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
-rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+
+[features]
+default = ["tcps"]
+# TCPS listener support. Disable for a minimal plaintext-only build; TLS
+# configuration is then rejected at server construction.
+tcps = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pemfile"]
 
 [dev-dependencies]
 oracle-rs = "0.1"

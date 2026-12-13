@@ -294,6 +294,16 @@ impl Default for ServerConfig {
     }
 }
 
+/// TCPS acceptor type: real with the `tcps` feature, uninhabited unit
+/// without — TLS configuration is rejected before one could ever exist.
+#[cfg(feature = "tcps")]
+type TlsAcceptor = tokio_rustls::TlsAcceptor;
+#[cfg(not(feature = "tcps"))]
+type TlsAcceptor = NoTlsAcceptor;
+#[cfg(not(feature = "tcps"))]
+#[derive(Clone)]
+struct NoTlsAcceptor;
+
 /// The TNS/TTI wire server. Accepts Oracle client connections, runs the TNS
 /// handshake and TTC authentication against the configured credential source,
 /// then serves the session loop on top of whatever typed
@@ -336,7 +346,10 @@ impl Server {
             None => info!("idle client reaping disabled"),
         }
 
-        let tls_acceptor = match (&self.config.tls_cert, &self.config.tls_key) {
+        let tls_acceptor: Option<TlsAcceptor> = match (&self.config.tls_cert, &self.config.tls_key)
+        {
+            (None, None) => None,
+            #[cfg(feature = "tcps")]
             (Some(cert), Some(key)) => match crate::tls::load_tls_acceptor(cert, key) {
                 Ok(a) => {
                     info!("TCPS enabled (cert {})", cert.display());
@@ -344,7 +357,12 @@ impl Server {
                 }
                 Err(e) => return Err(e),
             },
-            (None, None) => None,
+            #[cfg(not(feature = "tcps"))]
+            (Some(_), Some(_)) => {
+                return Err(Error::Protocol(
+                    "TLS configured but tnswire was built without the `tcps` feature".into(),
+                ));
+            }
             _ => {
                 return Err(Error::Protocol(
                     "TLS requires both --tls-cert and --tls-key".into(),
@@ -396,7 +414,7 @@ struct SuperviseArgs {
     listener: TcpListener,
     config: ServerConfig,
     factory: Arc<dyn OracleBackendFactory>,
-    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    tls_acceptor: Option<TlsAcceptor>,
     state: Arc<ServerState>,
     permits: Option<Arc<tokio::sync::Semaphore>>,
     control_rx: tokio::sync::mpsc::UnboundedReceiver<Control>,
@@ -610,14 +628,15 @@ fn count_outcome(
 
 async fn run_connection(
     stream: tokio::net::TcpStream,
-    acceptor: Option<tokio_rustls::TlsAcceptor>,
+    acceptor: Option<TlsAcceptor>,
     session_id: u64,
     addr: std::net::SocketAddr,
     config: ServerConfig,
     factory: Arc<dyn OracleBackendFactory>,
 ) -> Result<()> {
+    #[cfg(feature = "tcps")]
     if let Some(acceptor) = acceptor {
-        match acceptor.accept(stream).await {
+        return match acceptor.accept(stream).await {
             Ok(tls) => {
                 handle_connection(
                     crate::tns::TnsStream::new_tls(tls),
@@ -632,17 +651,18 @@ async fn run_connection(
                 warn!(session_id, %e, "TLS handshake failed");
                 Ok(())
             }
-        }
-    } else {
-        handle_connection(
-            crate::tns::TnsStream::new(stream),
-            session_id,
-            addr,
-            config,
-            factory,
-        )
-        .await
+        };
     }
+    #[cfg(not(feature = "tcps"))]
+    let _ = acceptor;
+    handle_connection(
+        crate::tns::TnsStream::new(stream),
+        session_id,
+        addr,
+        config,
+        factory,
+    )
+    .await
 }
 
 /// Resolves when the process receives SIGINT (Ctrl-C) or, on Unix, SIGTERM.
@@ -2410,6 +2430,65 @@ fn oracle_error_for_pos(error: &Error) -> (u32, String, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoFactory;
+
+    #[async_trait::async_trait]
+    impl OracleBackendFactory for NoFactory {
+        async fn open_typed_session(
+            &self,
+            _login: LoginContext,
+        ) -> Result<Arc<dyn crate::contract::BackendSession>> {
+            Err(Error::backend("no backend in tests"))
+        }
+    }
+
+    /// TLS configuration surface: with `tcps` a mismatched pair is rejected;
+    /// without the feature any TLS configuration is rejected explicitly.
+    #[cfg(not(feature = "tcps"))]
+    #[tokio::test]
+    async fn tls_configuration_is_rejected_without_the_tcps_feature() {
+        let factory: Arc<dyn OracleBackendFactory> = Arc::new(NoFactory);
+        let config = ServerConfig {
+            tls_cert: Some(std::path::PathBuf::from("cert.pem")),
+            tls_key: Some(std::path::PathBuf::from("key.pem")),
+            ..Default::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let error = match Server::new(config, factory)
+            .start_with_listener(listener)
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("TLS must be rejected without the tcps feature"),
+        };
+        assert!(
+            error.to_string().contains("tcps"),
+            "error names the missing feature: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_tls_pair_is_rejected_in_every_build() {
+        let factory: Arc<dyn OracleBackendFactory> = Arc::new(NoFactory);
+        let config = ServerConfig {
+            tls_cert: Some(std::path::PathBuf::from("cert.pem")),
+            tls_key: None,
+            ..Default::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let error = match Server::new(config, factory)
+            .start_with_listener(listener)
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("a cert without a key must be rejected"),
+        };
+        assert!(
+            error.to_string().contains("tls-key"),
+            "error explains the pairing: {error}"
+        );
+    }
 
     #[test]
     fn maps_backend_disconnects_to_oracle_session_errors() {
