@@ -13,7 +13,7 @@ use crate::backend::{
 };
 use crate::credentials::CredentialSource;
 use crate::error::{Error, Result};
-use crate::tns::{PacketType, SduMode, TnsStream, build_accept_response};
+use crate::tns::{Packet, PacketType, SduMode, TnsStream, build_accept_response};
 use crate::wire::{
     self, BindValue, build_dml_response, build_error_response, build_error_response_at,
 };
@@ -2282,20 +2282,44 @@ async fn race_break<T>(
     fut: impl std::future::Future<Output = T>,
 ) -> Result<T> {
     tokio::pin!(fut);
+    // Pipelined non-marker packets read while racing the statement. They are
+    // returned to the stream — in original order — on every exit path, so
+    // the next statement dispatch observes them exactly as if they had
+    // arrived after the response.
+    let mut buffered: Vec<Packet> = Vec::new();
+    let result = race_break_inner(tns, backend, &mut buffered, &mut fut).await;
+    for packet in buffered.into_iter().rev() {
+        tns.unread_packet(packet);
+    }
+    result
+}
+
+async fn race_break_inner<T>(
+    tns: &mut TnsStream,
+    backend: &dyn OracleBackend,
+    buffered: &mut Vec<Packet>,
+    fut: &mut std::pin::Pin<&mut impl std::future::Future<Output = T>>,
+) -> Result<T> {
     loop {
         tokio::select! {
             biased;
-            out = &mut fut => return Ok(out),
+            out = &mut *fut => return Ok(out),
             pkt = tns.read_packet() => match pkt {
                 Ok(p) if p.packet_type == PacketType::Marker => {
                     warn!("client break received; cancelling backend statement");
                     backend.cancel().await;
                     tns.write_packet(PacketType::Marker, &[0x02, 0x00, 0x02]).await?;
                 }
-                Ok(p) => warn!(
-                    "ignoring unexpected {:?} packet received mid-statement",
-                    p.packet_type
-                ),
+                Ok(p) => {
+                    // A pipelining client may already have sent its next
+                    // request. It must be dispatched in order after this
+                    // statement completes — never dropped.
+                    warn!(
+                        "buffering unexpected {:?} packet received mid-statement",
+                        p.packet_type
+                    );
+                    buffered.push(p);
+                }
                 Err(e) => return Err(e),
             }
         }

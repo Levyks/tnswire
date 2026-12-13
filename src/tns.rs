@@ -86,50 +86,6 @@ enum TnsInner {
 }
 
 impl TnsInner {
-    async fn io_read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        match self {
-            Self::Plain(s) => {
-                let mut off = 0;
-                while off < buf.len() {
-                    let n = AsyncReadExt::read(s, &mut buf[off..]).await?;
-                    if n == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "eof",
-                        ));
-                    }
-                    off += n;
-                }
-                Ok(())
-            }
-            Self::Tls(s) => {
-                let mut off = 0;
-                while off < buf.len() {
-                    let n = AsyncReadExt::read(&mut **s, &mut buf[off..]).await?;
-                    if n == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "eof",
-                        ));
-                    }
-                    off += n;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Read at most one byte; `None` at EOF. Cancel-safe: a cancelled call
-    /// consumes nothing.
-    async fn io_read_one(&mut self) -> std::io::Result<Option<u8>> {
-        let mut b = [0u8; 1];
-        let n = match self {
-            Self::Plain(s) => AsyncReadExt::read(s, &mut b).await?,
-            Self::Tls(s) => AsyncReadExt::read(&mut **s, &mut b).await?,
-        };
-        Ok((n == 1).then_some(b[0]))
-    }
-
     async fn io_write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         match self {
             Self::Plain(s) => {
@@ -159,10 +115,18 @@ pub struct TnsStream {
     /// length and little-endian fixed fields, so the oracle-rs frame-completion
     /// fixup below must be skipped for them.
     oci_client: bool,
-    /// A byte already read from the socket while probing for a continuation.
-    lookahead: Option<u8>,
-    /// A complete non-DATA packet read while probing for a continuation.
-    pushback: Option<Packet>,
+    /// Persistent per-connection decoder buffer (W1.2). Bytes arrive here in
+    /// single cancellation-safe reads and leave only when a complete frame —
+    /// header, payload and any frame-completion shortfall — is present, so a
+    /// `read_packet` future dropped at any point in its lifecycle consumes
+    /// nothing. Subsequent messages already received simply wait in the
+    /// buffer.
+    incoming: BytesMut,
+    /// Complete packets read ahead of their consumer — speculatively during
+    /// continuation probing, or mid-statement by `race_break` when a
+    /// pipelining client already sent its next request. Dispatched in order
+    /// before any further socket read.
+    pushback: std::collections::VecDeque<Packet>,
 }
 
 impl TnsStream {
@@ -172,8 +136,8 @@ impl TnsStream {
             mode: SduMode::Small,
             idle_timeout: None,
             oci_client: false,
-            lookahead: None,
-            pushback: None,
+            incoming: BytesMut::new(),
+            pushback: std::collections::VecDeque::new(),
         }
     }
 
@@ -188,8 +152,8 @@ impl TnsStream {
             mode: SduMode::Small,
             idle_timeout: None,
             oci_client: false,
-            lookahead: None,
-            pushback: None,
+            incoming: BytesMut::new(),
+            pushback: std::collections::VecDeque::new(),
         }
     }
 
@@ -220,35 +184,64 @@ impl TnsStream {
         self.idle_timeout = idle_timeout;
     }
 
-    async fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
-        let buf = match self.lookahead.take() {
-            Some(b) if !buf.is_empty() => {
-                buf[0] = b;
-                &mut buf[1..]
+    /// Top up the decoder buffer with one socket read. Cancellation-safe:
+    /// either the read completes and the bytes are owned by the persistent
+    /// buffer, or the future is dropped having consumed nothing. Never reads
+    /// more than one socket segment — anything already sent by the peer for
+    /// subsequent messages simply waits in the buffer.
+    async fn fill_incoming(&mut self) -> Result<()> {
+        const READ_CHUNK: usize = 16 * 1024;
+        let read = async {
+            self.incoming.reserve(READ_CHUNK);
+            // read_buf appends into the buffer's spare capacity in one socket
+            // read; cancellation either completes the read (bytes owned by
+            // the persistent buffer) or consumes nothing.
+            let n = match &mut self.inner {
+                TnsInner::Plain(s) => AsyncReadExt::read_buf(s, &mut self.incoming).await?,
+                TnsInner::Tls(s) => AsyncReadExt::read_buf(&mut **s, &mut self.incoming).await?,
+            };
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "eof",
+                ));
             }
-            other => {
-                self.lookahead = other;
-                buf
-            }
+            Ok(())
         };
-        if buf.is_empty() {
-            return Ok(());
-        }
         match self.idle_timeout {
-            Some(idle_timeout) => {
-                match timeout(idle_timeout, self.inner.io_read_exact(buf)).await {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(error)) => Err(error.into()),
-                    Err(_) => Err(Error::Protocol(format!(
-                        "TNS peer was idle for {} seconds while a packet was incomplete",
-                        idle_timeout.as_secs()
-                    ))),
-                }
-            }
+            Some(idle_timeout) => match timeout(idle_timeout, read).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(error.into()),
+                Err(_) => Err(Error::Protocol(format!(
+                    "TNS peer was idle for {} seconds while a packet was incomplete",
+                    idle_timeout.as_secs()
+                ))),
+            },
             None => {
-                self.inner.io_read_exact(buf).await?;
+                read.await?;
                 Ok(())
             }
+        }
+    }
+
+    /// Does the buffer already hold bytes of a further packet?
+    fn buffered_bytes_pending(&self) -> bool {
+        !self.incoming.is_empty()
+    }
+
+    /// Probe whether more bytes arrive within `wait`, leaving whatever
+    /// arrives inside the decoder buffer. `false` on timeout or EOF.
+    async fn probe_incoming(&mut self, wait: Duration) -> Result<bool> {
+        if self.buffered_bytes_pending() {
+            return Ok(true);
+        }
+        match timeout(wait, self.fill_incoming()).await {
+            Ok(Ok(())) => Ok(true),
+            // A timeout is inconclusive rather than fatal; EOF means no
+            // continuation can ever arrive, which the caller treats as none.
+            Ok(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Ok(false),
         }
     }
 
@@ -267,7 +260,7 @@ impl TnsStream {
         while last_full && self.continuation_pending().await? {
             let next = self.read_packet().await?;
             if next.packet_type != PacketType::Data {
-                self.pushback = Some(next);
+                self.pushback.push_back(next);
                 break;
             }
             last_full = is_full_client_fragment(&next);
@@ -288,16 +281,12 @@ impl TnsStream {
         payload: &mut Vec<u8>,
         wait: Duration,
     ) -> Result<bool> {
-        if self.lookahead.is_none() {
-            match timeout(wait, self.inner.io_read_one()).await {
-                Ok(Ok(Some(b))) => self.lookahead = Some(b),
-                Ok(Ok(None)) | Err(_) => return Ok(false),
-                Ok(Err(e)) => return Err(e.into()),
-            }
+        if !self.probe_incoming(wait).await? {
+            return Ok(false);
         }
         let next = self.read_packet().await?;
         if next.packet_type != PacketType::Data {
-            self.pushback = Some(next);
+            self.pushback.push_back(next);
             return Ok(false);
         }
         payload.extend_from_slice(next.payload.get(2..).unwrap_or_default());
@@ -306,124 +295,62 @@ impl TnsStream {
 
     /// Does another packet start within [`CONTINUATION_WAIT`]?
     async fn continuation_pending(&mut self) -> Result<bool> {
-        if self.lookahead.is_some() {
-            return Ok(true);
-        }
-        match timeout(CONTINUATION_WAIT, self.inner.io_read_one()).await {
-            Ok(Ok(Some(b))) => {
-                self.lookahead = Some(b);
-                Ok(true)
-            }
-            Ok(Ok(None)) | Err(_) => Ok(false),
-            Ok(Err(e)) => Err(e.into()),
-        }
+        self.probe_incoming(CONTINUATION_WAIT).await
     }
 
+    /// Return a packet read out of order — for example a pipelined request
+    /// received mid-statement — to the head of the read stream, preserving
+    /// dispatch order ahead of anything not yet read.
+    pub(crate) fn unread_packet(&mut self, packet: Packet) {
+        self.pushback.push_front(packet);
+    }
+
+    /// Extract one complete packet from the persistent decoder buffer,
+    /// filling it with cancellation-safe reads as needed. Dropping this
+    /// future at any point — including mid-header inside `race_break` —
+    /// consumes nothing: bytes leave the buffer only when a whole frame is
+    /// present.
     pub async fn read_packet(&mut self) -> Result<Packet> {
-        if let Some(p) = self.pushback.take() {
+        if let Some(p) = self.pushback.pop_front() {
             return Ok(p);
         }
-        let header = match self.mode {
-            SduMode::Small => {
-                let mut h = [0u8; 8];
-                self.read_exact(&mut h).await?;
-                h
-            }
-            SduMode::Large => {
-                // Large SDU uses 4-byte length, then type, flags, header checksum (6 bytes total?)
-                // Actually based on oracle-rs: for protocol >= 315, header is:
-                // 4-byte length, 1-byte type, 1-byte flags, 2-byte checksum = 8 bytes
-                let mut h = [0u8; 8];
-                self.read_exact(&mut h).await?;
-                h
-            }
-        };
-        let (length, used_small_header) = packet_length(&header, self.mode);
-
-        if !(8..=MAX_TNS_PACKET_SIZE).contains(&length) {
-            return Err(Error::Protocol(format!(
-                "invalid tns packet length {length}"
-            )));
-        }
-
-        let packet_type = PacketType::try_from(header[4])?;
-        let flags = header[5];
-
-        let payload_len = length - 8;
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            self.read_exact(&mut payload).await?;
-        }
-        // Real Oracle servers frame TTC DATA payloads by message content and treat
-        // the packet length as advisory. oracle-rs 0.1.7's FetchMessage under-counts
-        // the 2-byte data-flags field, leaving the trailing bytes of the request body
-        // outside the declared length. Read the shortfall here so the wire stays in
-        // sync; correctly-framed clients never trigger the extra read.
-        if packet_type == PacketType::Data && payload.len() >= 5 && !self.oci_client {
-            const TTC_MSG_FUNCTION: u8 = 0x03;
-            const TTC_FUNC_FETCH: u8 = 0x05;
-            if payload[2] == TTC_MSG_FUNCTION && payload[3] == TTC_FUNC_FETCH {
-                let mut off = 5;
-                off = self.complete_ub(&mut payload, off).await?; // cursor id (ub4)
-                let _ = self.complete_ub(&mut payload, off).await?; // row count (ub4)
-                tracing::debug!(
-                    declared_length = length,
-                    completed_length = payload.len(),
-                    "completed Fetch TTC frame"
-                );
+        loop {
+            match frame_requirement(&self.incoming, self.mode, self.oci_client)? {
+                FrameRequirement::Complete(total) => {
+                    let frame = self.incoming.split_to(total);
+                    let header: &[u8] = &frame[..8];
+                    let (length, used_small_header) =
+                        packet_length(header.try_into().expect("8 header bytes"), self.mode);
+                    let packet_type = PacketType::try_from(header[4])?;
+                    let flags = header[5];
+                    let payload = frame[8..].to_vec();
+                    tracing::debug!(
+                        ?packet_type,
+                        length,
+                        used_small_header,
+                        payload_len = payload.len(),
+                        "TNS packet read"
+                    );
+                    if std::env::var("TNSWIRE_WIRE_DUMP").is_ok() {
+                        eprintln!(
+                            "<< {:?} len={} payload={}",
+                            packet_type,
+                            length,
+                            hex_dump(&payload)
+                        );
+                    }
+                    return Ok(Packet {
+                        packet_type,
+                        flags,
+                        wire_len: length,
+                        payload: Bytes::from(payload),
+                    });
+                }
+                FrameRequirement::Incomplete => {
+                    self.fill_incoming().await?;
+                }
             }
         }
-
-        // DATA payloads include credentials and SQL values.  Never log their bytes.
-        tracing::debug!(
-            ?packet_type,
-            length,
-            used_small_header,
-            payload_len = payload.len(),
-            "TNS packet read"
-        );
-        if std::env::var("TNSWIRE_WIRE_DUMP").is_ok() {
-            eprintln!(
-                "<< {:?} len={} payload={}",
-                packet_type,
-                length,
-                hex_dump(&payload)
-            );
-        }
-
-        Ok(Packet {
-            packet_type,
-            flags,
-            wire_len: length,
-            payload: Bytes::from(payload),
-        })
-    }
-
-    async fn read_more(&mut self, buf: &mut Vec<u8>, n: usize) -> Result<()> {
-        let start = buf.len();
-        if start + n > MAX_TNS_PACKET_SIZE {
-            return Err(Error::Protocol("oversized TNS packet completion".into()));
-        }
-        buf.resize(start + n, 0);
-        self.read_exact(&mut buf[start..]).await?;
-        Ok(())
-    }
-
-    /// Ensure `buf` holds a complete Oracle ub2/ub4/ub8 at `off`; return the offset
-    /// just past it. Wire form: 1 length byte L (mask 0x7f, 0..=8) then L value bytes.
-    async fn complete_ub(&mut self, buf: &mut Vec<u8>, off: usize) -> Result<usize> {
-        if buf.len() <= off {
-            self.read_more(buf, off + 1 - buf.len()).await?;
-        }
-        let l = (buf[off] & 0x7f) as usize;
-        if l > 8 {
-            return Err(Error::Protocol(format!("bad ub length {l}")));
-        }
-        let end = off + 1 + l;
-        if buf.len() < end {
-            self.read_more(buf, end - buf.len()).await?;
-        }
-        Ok(end)
     }
 
     pub async fn write_packet(&mut self, packet_type: PacketType, payload: &[u8]) -> Result<()> {
@@ -601,6 +528,68 @@ fn hex_dump(bytes: &[u8]) -> String {
 /// after negotiating large-SDU mode. Oracle servers accept that legacy frame,
 /// so do likewise when its checksum slots are zero and its small length is a
 /// valid complete TNS packet. Normal large-SDU traffic remains large-SDU.
+/// Result of inspecting the decoder buffer for one frame.
+enum FrameRequirement {
+    /// A complete frame of this many bytes (header included) is present.
+    Complete(usize),
+    /// More bytes are needed before the frame boundary is even decidable.
+    Incomplete,
+}
+
+/// Pure frame-boundary computation over the decoder buffer. Replicates the
+/// streaming parse exactly: 8 header bytes, the declared length, and — for
+/// non-OCI Fetch frames — the oracle-rs completion shortfall where the two
+/// trailing ub length-prefixed fields run past the declared length. Never
+/// consumes anything; the caller advances the buffer only on `Complete`.
+fn frame_requirement(buf: &[u8], mode: SduMode, oci_client: bool) -> Result<FrameRequirement> {
+    if buf.len() < 8 {
+        return Ok(FrameRequirement::Incomplete);
+    }
+    let header: [u8; 8] = buf[..8].try_into().expect("slice of 8");
+    let (length, _) = packet_length(&header, mode);
+    if !(8..=MAX_TNS_PACKET_SIZE).contains(&length) {
+        return Err(Error::Protocol(format!(
+            "invalid tns packet length {length}"
+        )));
+    }
+    if buf.len() < length {
+        return Ok(FrameRequirement::Incomplete);
+    }
+    let mut total = length;
+    // oracle-rs 0.1.7's FetchMessage under-counts the 2-byte data-flags
+    // field; the trailing bytes of the request body live outside the
+    // declared length. Extend the frame to cover both ub length-prefixed
+    // fields exactly as the streaming completion did.
+    let packet_type = header[4];
+    if packet_type == PacketType::Data as u8 && length >= 8 + 5 && !oci_client {
+        const TTC_MSG_FUNCTION: u8 = 0x03;
+        const TTC_FUNC_FETCH: u8 = 0x05;
+        if buf[8 + 2] == TTC_MSG_FUNCTION && buf[8 + 3] == TTC_FUNC_FETCH {
+            // Two ub fields at payload offsets 5 and after the first.
+            let mut off = 8 + 5;
+            for _ in 0..2 {
+                if buf.len() <= off {
+                    return Ok(FrameRequirement::Incomplete);
+                }
+                let l = (buf[off] & 0x7f) as usize;
+                if l > 8 {
+                    return Err(Error::Protocol(format!("bad ub length {l}")));
+                }
+                let end = off + 1 + l;
+                if end > MAX_TNS_PACKET_SIZE {
+                    return Err(Error::Protocol("oversized TNS packet completion".into()));
+                }
+                if buf.len() < end {
+                    return Ok(FrameRequirement::Incomplete);
+                }
+                off = end;
+            }
+            total = total.max(off);
+        }
+    }
+    Ok(FrameRequirement::Complete(total))
+}
+
 fn packet_length(header: &[u8; 8], mode: SduMode) -> (usize, bool) {
     match mode {
         SduMode::Small => (u16::from_be_bytes([header[0], header[1]]) as usize, true),
@@ -753,5 +742,142 @@ mod tests {
         let error = tns.read_packet().await.unwrap_err();
         assert!(matches!(error, Error::Protocol(message) if message.contains("idle")));
         client.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cancel_safety_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        fn no_op(_: *const ()) {}
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    /// Poll a future once; returns Some(output) if ready.
+    fn poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> Option<F::Output> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        match Pin::new(fut).poll(&mut cx) {
+            Poll::Ready(out) => Some(out),
+            Poll::Pending => None,
+        }
+    }
+
+    fn data_packet(payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u16;
+        let mut frame = len.to_be_bytes().to_vec();
+        frame.extend_from_slice(&[0, 0, 6, 0, 0, 0]); // type Data(6), flags, rest
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// W1.2: a read_packet future dropped mid-header consumes nothing —
+    /// polling it partially at every header/payload split point, then
+    /// dropping, must leave the stream intact for the next read.
+    #[tokio::test]
+    async fn cancelled_read_at_every_split_point_preserves_frame() {
+        for split in 0..20usize {
+            let (a, mut b) = tokio::io::duplex(4096);
+            let mut stream = TnsStream::new_tls(a);
+            let payload = vec![0xAAu8; 12];
+            let frame = data_packet(&payload);
+            // Write only `split` bytes of the frame first.
+            let prefix = split.min(frame.len());
+            tokio::io::AsyncWriteExt::write_all(&mut b, &frame[..prefix])
+                .await
+                .unwrap();
+
+            {
+                let mut fut = Box::pin(stream.read_packet());
+                // Poll once or twice: the future may start filling but must
+                // not complete — the frame is incomplete.
+                let _ = poll_once(&mut fut);
+                drop(fut);
+            }
+            // Complete the frame and read it for real: the decoder must
+            // deliver exactly the original packet regardless of how far the
+            // cancelled future had progressed.
+            tokio::io::AsyncWriteExt::write_all(&mut b, &frame[prefix..])
+                .await
+                .unwrap();
+            let packet = stream.read_packet().await.unwrap();
+            assert_eq!(packet.packet_type, PacketType::Data, "split {split}");
+            assert_eq!(packet.payload.as_ref(), payload.as_slice(), "split {split}");
+        }
+    }
+
+    /// W1.2: bytes of the next request already sitting in the buffer are
+    /// never lost — two concatenated frames arrive as two exact packets.
+    #[tokio::test]
+    async fn buffered_subsequent_packet_survives() {
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut stream = TnsStream::new_tls(a);
+        let first = data_packet(&[1, 2, 3, 4]);
+        let second = data_packet(&[9, 8, 7]);
+        let mut both = first.clone();
+        both.extend_from_slice(&second);
+        tokio::io::AsyncWriteExt::write_all(&mut b, &both)
+            .await
+            .unwrap();
+
+        let p1 = stream.read_packet().await.unwrap();
+        assert_eq!(p1.payload.as_ref(), &[1, 2, 3, 4]);
+        let p2 = stream.read_packet().await.unwrap();
+        assert_eq!(p2.payload.as_ref(), &[9, 8, 7]);
+    }
+
+    /// W1.2: fragmented payload delivery — one byte per socket read — still
+    /// assembles the exact frame.
+    #[tokio::test]
+    async fn byte_at_a_time_delivery_assembles_frame() {
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut stream = TnsStream::new_tls(a);
+        let payload: Vec<u8> = (0..40u8).collect();
+        let frame = data_packet(&payload);
+        let writer = tokio::spawn(async move {
+            for byte in frame {
+                tokio::io::AsyncWriteExt::write_all(&mut b, &[byte])
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        let packet = stream.read_packet().await.unwrap();
+        assert_eq!(packet.payload.as_ref(), payload.as_slice());
+        writer.await.unwrap();
+    }
+
+    /// W1.2: cancelling mid-packet leaves a subsequent COMPLETE packet —
+    /// written before the cancellation point — fully decodable, including
+    /// when the cancelled future had already consumed part of the first
+    /// frame into its own progress.
+    #[tokio::test]
+    async fn cancel_then_complete_packet_decodes_exactly() {
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut stream = TnsStream::new_tls(a);
+        let payload = vec![0x55u8; 30];
+        let frame = data_packet(&payload);
+        // Write a fragment, start a read, cancel it, then write the rest
+        // plus a second frame.
+        tokio::io::AsyncWriteExt::write_all(&mut b, &frame[..5])
+            .await
+            .unwrap();
+        {
+            let mut fut = Box::pin(stream.read_packet());
+            let _ = poll_once(&mut fut);
+            drop(fut);
+        }
+        tokio::io::AsyncWriteExt::write_all(&mut b, &frame[5..])
+            .await
+            .unwrap();
+        let packet = stream.read_packet().await.unwrap();
+        assert_eq!(packet.payload.as_ref(), payload.as_slice());
     }
 }
