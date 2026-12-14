@@ -4365,6 +4365,26 @@ pub fn encode_oracle_number_decimal(value: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compile_caps_advertise_big_chunk_clr() {
+        // write_bytes_with_length always emits big-chunk CLR framing; the
+        // server caps must advertise it or ojdbc decodes small chunks and
+        // desynchronizes into a client hang (see the commit message).
+        assert_eq!(super::SERVER_COMPILE_CAPS[37] & 0x20, 0x20);
+    }
+
+    #[test]
+    fn long_string_uses_big_chunk_framing() {
+        // 300-byte value: [0xFE][ub4 300 = 02 01 2C][bytes][ub4 0 = 00].
+        let mut buf = crate::buffer::WriteBuffer::new();
+        buf.write_string_with_length(Some(&"x".repeat(300)));
+        let bytes = buf.freeze();
+        assert_eq!(bytes[0], 0xFE);
+        assert_eq!(&bytes[1..4], &[0x02, 0x01, 0x2C]);
+        assert_eq!(bytes.len(), 1 + 3 + 300 + 1);
+        assert_eq!(bytes[bytes.len() - 1], 0);
+    }
+
 
     #[test]
     fn oci_autocommit_bits_are_decoded() {
