@@ -110,7 +110,7 @@ pub mod ttc;
 pub mod wire;
 
 pub use backend::{DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor};
-pub use credentials::{CredentialSource, Credentials};
+pub use credentials::{AuthSecret, CredentialSource, Credentials, PasswordVerifier};
 pub use error::{Error, Result};
 pub use runtime::{AsyncJoinHandle, AsyncRuntime, AsyncTcpListener, TaskJoinError};
 pub use server::{

@@ -16,14 +16,60 @@
 
 use std::collections::HashMap;
 
+/// Pre-derived O5LOGON password verifiers (11g MD5/SHA1 and 12c PBKDF2-SHA512).
+///
+/// Allows challenge/response verification without storing or exposing the
+/// plaintext password.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PasswordVerifier {
+    /// Oracle 11g salt (`vfr_data`).
+    pub salt_11g: [u8; 16],
+    /// Oracle 11g AES-192 key: `SHA1(password || salt_11g) || [0; 4]`.
+    pub hash_11g: [u8; 24],
+    /// Oracle 12c salt (`vfr_data`).
+    pub salt_12c: [u8; 16],
+    /// Oracle 12c PBKDF2 iteration count (`vgen_count`).
+    pub rounds_12c: u32,
+    /// Oracle 12c PBKDF2-SHA512 speedy key (`64` bytes).
+    pub key_12c: [u8; 64],
+}
+
+impl std::fmt::Debug for PasswordVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordVerifier")
+            .field("salt_11g", &"<redacted>")
+            .field("hash_11g", &"<redacted>")
+            .field("salt_12c", &"<redacted>")
+            .field("rounds_12c", &self.rounds_12c)
+            .field("key_12c", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Secret material resolved for one authenticating Oracle user.
+#[derive(Clone)]
+pub enum AuthSecret {
+    Password(String),
+    Verifier(PasswordVerifier),
+}
+
+impl std::fmt::Debug for AuthSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Password(_) => f.write_str("AuthSecret::Password(<redacted>)"),
+            Self::Verifier(v) => f.debug_tuple("AuthSecret::Verifier").field(v).finish(),
+        }
+    }
+}
+
 /// Credential lookup boundary used by the server during login.
 ///
 /// Oracle authentication is challenge/response: the password never crosses
-/// the wire, so the server must already hold the cleartext-equivalent
-/// password locally to verify the client's proof (and hand it to the backend
-/// factory). Implement this trait to look passwords up from wherever they
-/// live — a secret store, a file watcher, a directory. The blanket
-/// implementation on [`Credentials`] covers the common static-store case.
+/// the wire, so the server must hold either the password or pre-derived
+/// O5LOGON verifiers locally to verify the client's proof. Implement this trait
+/// to look credentials up from wherever they live — a secret store, a file
+/// watcher, a database catalog. The blanket implementation on [`Credentials`]
+/// covers the common static-store case.
 ///
 /// Implementations must be cheap and non-blocking: the lookup runs on the
 /// session task inside the login handshake.
@@ -32,6 +78,12 @@ pub trait CredentialSource: Send + Sync {
     /// login with ORA-01017. Lookup should treat the username
     /// case-insensitively (Oracle folds unquoted usernames).
     fn password_for(&self, user: &str) -> Option<String>;
+
+    /// The secret (plaintext password or pre-derived verifiers) to run the
+    /// login challenge with, or `None` to reject the login with ORA-01017.
+    fn secret_for(&self, user: &str) -> Option<AuthSecret> {
+        self.password_for(user).map(AuthSecret::Password)
+    }
 
     /// Whether this source accepts a single shared password for every user —
     /// a development convenience that must never be reachable from outside
@@ -190,5 +242,32 @@ mod tests {
         assert!(c.rejects_unknown_users());
         assert_eq!(c.password_for("scott"), None);
         assert_eq!(c.password_for("postgres"), None);
+        assert!(c.secret_for("scott").is_none());
+    }
+
+    #[test]
+    fn verifier_and_secret_debug_redact_secrets() {
+        let verifier = PasswordVerifier {
+            salt_11g: [0xAA; 16],
+            hash_11g: [0xBB; 24],
+            salt_12c: [0xCC; 16],
+            rounds_12c: 4096,
+            key_12c: [0xDD; 64],
+        };
+        let v_dbg = format!("{verifier:?}");
+        assert!(!v_dbg.contains("187"), "{v_dbg}");
+        assert!(!v_dbg.contains("221"), "{v_dbg}");
+        assert!(v_dbg.contains("4096"), "{v_dbg}");
+        assert!(v_dbg.contains("<redacted>"), "{v_dbg}");
+
+        let pw_secret = AuthSecret::Password("supersecret_pw".into());
+        let pw_dbg = format!("{pw_secret:?}");
+        assert!(!pw_dbg.contains("supersecret_pw"), "{pw_dbg}");
+        assert!(pw_dbg.contains("<redacted>"), "{pw_dbg}");
+
+        let v_secret = AuthSecret::Verifier(verifier);
+        let vs_dbg = format!("{v_secret:?}");
+        assert!(!vs_dbg.contains("221"), "{vs_dbg}");
+        assert!(vs_dbg.contains("<redacted>"), "{vs_dbg}");
     }
 }

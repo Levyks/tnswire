@@ -11,7 +11,7 @@ use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::auth::{AuthState, hex_upper};
 use crate::backend::{ColumnMeta, DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor};
-use crate::credentials::CredentialSource;
+use crate::credentials::{AuthSecret, CredentialSource};
 use crate::error::{Error, Result};
 use crate::runtime::{AsyncJoinHandle, AsyncRuntime, AsyncTcpListener, TaskJoinError};
 use crate::tns::{Packet, PacketType, SduMode, TnsStream, build_accept_response};
@@ -1277,12 +1277,12 @@ async fn handle_connection<R: AsyncRuntime>(
         username
     };
 
-    // Resolve the Oracle username to a pre-declared password. The login is a
-    // challenge/response, so the server must already hold the password to both
-    // verify the client's proof and hand it to the backend factory. An unknown
+    // Resolve the Oracle username to a pre-declared password or pre-derived
+    // verifier. The login is a challenge/response, so the server must hold the
+    // password or verifier locally to verify the client's proof. An unknown
     // user with no fallback configured is rejected up front.
-    let db_password = match config.credentials.password_for(&username) {
-        Some(p) => p,
+    let auth_secret = match config.credentials.secret_for(&username) {
+        Some(secret) => secret,
         None => {
             debug!("no credential for user {username:?}");
             tns.write_packet(
@@ -1303,7 +1303,6 @@ async fn handle_connection<R: AsyncRuntime>(
     // Auth verifier family follows the impersonated release. The 12c PBKDF2
     // verifier is required by python-oracledb thin and modern JDBC thin; the
     // 11g O5LOGON verifier is for older clients.
-    let password = db_password.clone();
     // The 11g O5LOGON (MD5) verifier is what python-oracledb thin negotiates for
     // an 11g server. ojdbc's O5Logon helper is hardwired to O7L multi-round
     // (PBKDF2) and can't do the MD5 path, so serve it the 12c PBKDF2 verifier
@@ -1314,10 +1313,27 @@ async fn handle_connection<R: AsyncRuntime>(
     // under an 11g persona (only the banner / release stay 11g).
     let use_11g =
         config.oracle_version == OracleVersion::V11g && !newer_describe_framing && !oci_dialect;
-    let mut auth_state = if use_11g {
-        AuthState::new_11g(password)
-    } else {
-        AuthState::new_12c(password)
+    let (mut auth_state, db_password) = match auth_secret {
+        AuthSecret::Password(password) => {
+            let state = if use_11g {
+                AuthState::new_11g(password.clone())
+            } else {
+                AuthState::new_12c(password.clone())
+            };
+            (state, password)
+        }
+        AuthSecret::Verifier(verifier) => {
+            let state = if use_11g {
+                AuthState::new_11g_from_verifier(verifier.salt_11g, verifier.hash_11g)
+            } else {
+                AuthState::new_12c_from_verifier(
+                    verifier.salt_12c,
+                    verifier.rounds_12c,
+                    verifier.key_12c,
+                )
+            };
+            (state, String::new())
+        }
     };
 
     let sesskey = hex_upper(&auth_state.phase_one_sesskey());
