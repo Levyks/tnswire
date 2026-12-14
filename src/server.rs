@@ -1,16 +1,19 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use socket2::SockRef;
-use tokio::net::TcpListener;
+use futures_util::FutureExt;
+use futures_util::future::Fuse;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::auth::{AuthState, hex_upper};
 use crate::backend::{ColumnMeta, DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor};
 use crate::credentials::CredentialSource;
 use crate::error::{Error, Result};
+use crate::runtime::{AsyncJoinHandle, AsyncRuntime, AsyncTcpListener, TaskJoinError};
 use crate::tns::{Packet, PacketType, SduMode, TnsStream, build_accept_response};
 use crate::wire::{self, build_dml_response, build_error_response, build_error_response_at};
 
@@ -30,39 +33,39 @@ type PendingCursorOut = (
 /// period expires.
 struct SessionCancel {
     flag: AtomicBool,
-    wake: tokio::sync::Notify,
+    wake: event_listener::Event,
 }
 
 impl SessionCancel {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             flag: AtomicBool::new(false),
-            wake: tokio::sync::Notify::new(),
+            wake: event_listener::Event::new(),
         })
     }
 
     fn cancel(&self) {
-        self.flag.store(true, Ordering::Relaxed);
-        self.wake.notify_waiters();
+        self.flag.store(true, Ordering::SeqCst);
+        self.wake.notify(usize::MAX);
     }
 
     fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Relaxed)
+        self.flag.load(Ordering::SeqCst)
     }
 
     async fn cancelled(&self) {
         // Registered before polling so a cancel between the check and the
         // await is never lost.
-        if self.is_cancelled() {
-            return;
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let listener = self.wake.listen();
+            if self.is_cancelled() {
+                return;
+            }
+            listener.await;
         }
-        let notified = self.wake.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.is_cancelled() {
-            return;
-        }
-        notified.await;
     }
 }
 
@@ -77,7 +80,7 @@ enum Control {
 /// listeners in one process never share permits, identifiers or registries.
 struct ServerState {
     local_addr: std::net::SocketAddr,
-    control: tokio::sync::mpsc::UnboundedSender<Control>,
+    control: async_channel::Sender<Control>,
     sessions: std::sync::Mutex<HashMap<u64, Arc<SessionCancel>>>,
     next_id: AtomicU64,
     accepted_total: AtomicU64,
@@ -110,12 +113,27 @@ impl std::fmt::Display for ShutdownReport {
     }
 }
 
+trait SupervisorTask:
+    Future<Output = std::result::Result<ShutdownReport, TaskJoinError>> + Unpin + Send
+{
+    fn abort_task(&mut self);
+}
+
+impl<H> SupervisorTask for H
+where
+    H: AsyncJoinHandle<ShutdownReport>,
+{
+    fn abort_task(&mut self) {
+        self.abort();
+    }
+}
+
 /// Owning handle for a running listener. Dropping the handle requests
 /// cancellation without blocking; use [`ServerHandle::shutdown`] for an
 /// orderly, reported stop.
 pub struct ServerHandle {
     state: Arc<ServerState>,
-    supervisor: Option<tokio::task::JoinHandle<ShutdownReport>>,
+    supervisor: std::sync::Mutex<Option<Box<dyn SupervisorTask>>>,
 }
 
 impl ServerHandle {
@@ -129,7 +147,7 @@ impl ServerHandle {
     pub async fn stop_accepting(&self) -> Result<()> {
         self.state
             .control
-            .send(Control::StopAccepting)
+            .try_send(Control::StopAccepting)
             .map_err(|_| Error::Protocol("server supervisor is gone".into()))?;
         Ok(())
     }
@@ -158,12 +176,17 @@ impl ServerHandle {
     /// Orderly shutdown: close admission, signal live sessions, wait up to
     /// `grace` for them to finish, then abort the remainder and join them.
     /// The report counts what happened to every accepted session.
-    pub async fn shutdown(mut self, grace: Duration) -> Result<ShutdownReport> {
+    pub async fn shutdown(self, grace: Duration) -> Result<ShutdownReport> {
         self.state
             .control
-            .send(Control::Shutdown(grace))
+            .try_send(Control::Shutdown(grace))
             .map_err(|_| Error::Protocol("server supervisor is gone".into()))?;
-        let Some(supervisor) = self.supervisor.take() else {
+        let supervisor = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(supervisor) = supervisor else {
             return Err(Error::Protocol("server already shut down".into()));
         };
         supervisor
@@ -176,9 +199,17 @@ impl Drop for ServerHandle {
     fn drop(&mut self) {
         // Drop requests cancellation without blocking: zero grace, and the
         // supervisor task itself is aborted if it does not finish promptly.
-        let _ = self.state.control.send(Control::Shutdown(Duration::ZERO));
-        if let Some(supervisor) = &self.supervisor {
-            supervisor.abort();
+        let _ = self
+            .state
+            .control
+            .try_send(Control::Shutdown(Duration::ZERO));
+        if let Some(supervisor) = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            supervisor.abort_task();
         }
     }
 }
@@ -312,7 +343,7 @@ impl Default for ServerConfig {
 /// TCPS acceptor type: real with the `tcps` feature, uninhabited unit
 /// without — TLS configuration is rejected before one could ever exist.
 #[cfg(feature = "tcps")]
-type TlsAcceptor = tokio_rustls::TlsAcceptor;
+type TlsAcceptor = futures_rustls::TlsAcceptor;
 #[cfg(not(feature = "tcps"))]
 type TlsAcceptor = NoTlsAcceptor;
 #[cfg(not(feature = "tcps"))]
@@ -384,17 +415,22 @@ impl Server {
         Self { config, factory }
     }
 
-    /// Bind `config.listen_addr` and start serving. Signal handling belongs
-    /// to the host: await whatever triggers shutdown, then call
-    /// [`ServerHandle::shutdown`].
-    pub async fn start(self) -> Result<ServerHandle> {
-        let listener = TcpListener::bind(&self.config.listen_addr).await?;
-        self.start_with_listener(listener).await
+    /// Bind `config.listen_addr` using `runtime` and start serving. Signal
+    /// handling belongs to the host: await whatever triggers shutdown, then
+    /// call [`ServerHandle::shutdown`].
+    pub async fn start_with_runtime<R: AsyncRuntime>(self, runtime: R) -> Result<ServerHandle> {
+        let listener = runtime.bind(&self.config.listen_addr).await?;
+        self.start_with_listener_and_runtime(listener, runtime)
+            .await
     }
 
-    /// Start serving on a pre-bound listener. Validates configuration and
-    /// builds the TLS acceptor before reporting ready.
-    pub async fn start_with_listener(self, listener: TcpListener) -> Result<ServerHandle> {
+    /// Start serving on a pre-bound runtime listener. Validates configuration
+    /// and builds the TLS acceptor before reporting ready.
+    pub async fn start_with_listener_and_runtime<R: AsyncRuntime>(
+        self,
+        listener: R::Listener,
+        runtime: R,
+    ) -> Result<ServerHandle> {
         let local_addr = listener.local_addr()?;
         // W1.3: a development fallback credential — one shared password for
         // every user — is convenient exactly as long as it cannot be reached
@@ -435,7 +471,7 @@ impl Server {
             }
         };
 
-        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (control_tx, control_rx) = async_channel::unbounded();
         let state = Arc::new(ServerState {
             local_addr,
             control: control_tx,
@@ -446,8 +482,9 @@ impl Server {
         let permits = self
             .config
             .max_sessions
-            .map(|max| Arc::new(tokio::sync::Semaphore::new(max)));
-        let supervisor = tokio::spawn(supervise(SuperviseArgs {
+            .map(|max| Arc::new(async_lock::Semaphore::new(max)));
+        let supervisor = runtime.spawn(supervise(SuperviseArgs {
+            runtime: runtime.clone(),
             listener,
             config: self.config.clone(),
             factory: self.factory.clone(),
@@ -458,14 +495,50 @@ impl Server {
         }));
         Ok(ServerHandle {
             state,
-            supervisor: Some(supervisor),
+            supervisor: std::sync::Mutex::new(Some(Box::new(supervisor))),
         })
+    }
+
+    /// Run the server on `runtime` until `shutdown` resolves, then perform an
+    /// orderly shutdown with [`ServerConfig::shutdown_grace`].
+    pub async fn serve_until<R, F>(self, runtime: R, shutdown: F) -> Result<ShutdownReport>
+    where
+        R: AsyncRuntime,
+        F: Future<Output = ()> + Send,
+    {
+        let grace = self.config.shutdown_grace;
+        let handle = self.start_with_runtime(runtime).await?;
+        shutdown.await;
+        handle.shutdown(grace).await
+    }
+
+    /// Bind `config.listen_addr` on the default Tokio runtime and start
+    /// serving. Signal handling belongs to the host: await whatever triggers
+    /// shutdown, then call [`ServerHandle::shutdown`].
+    #[cfg(feature = "runtime-tokio")]
+    pub async fn start(self) -> Result<ServerHandle> {
+        self.start_with_runtime(crate::runtime::TokioRuntime).await
+    }
+
+    /// Start serving on a pre-bound Tokio listener. Validates configuration and
+    /// builds the TLS acceptor before reporting ready.
+    #[cfg(feature = "runtime-tokio")]
+    pub async fn start_with_listener(
+        self,
+        listener: tokio::net::TcpListener,
+    ) -> Result<ServerHandle> {
+        self.start_with_listener_and_runtime(
+            crate::runtime::TokioTcpListener::new(listener),
+            crate::runtime::TokioRuntime,
+        )
+        .await
     }
 
     /// Convenience wrapper matching the historical behaviour: serve until
     /// Ctrl-C/SIGTERM, then shut down with the configured grace. Hosts that
     /// embed the server should use [`Server::start`] and drive shutdown
     /// themselves.
+    #[cfg(feature = "runtime-tokio")]
     pub async fn run(self) -> Result<()> {
         let handle = self.start().await?;
         shutdown_signal().await;
@@ -475,33 +548,56 @@ impl Server {
     }
 }
 
-struct SuperviseArgs {
-    listener: TcpListener,
+/// Start serving `config` + `factory` using any [`AsyncRuntime`] implementation.
+pub async fn serve_with_runtime<R: AsyncRuntime>(
+    runtime: R,
+    config: ServerConfig,
+    factory: Arc<dyn OracleBackendFactory>,
+) -> Result<ServerHandle> {
+    Server::new(config, factory)
+        .start_with_runtime(runtime)
+        .await
+}
+
+/// Convenience Tokio entrypoint equivalent to `Server::new(config, factory).start().await`.
+#[cfg(feature = "runtime-tokio")]
+pub async fn serve(
+    config: ServerConfig,
+    factory: Arc<dyn OracleBackendFactory>,
+) -> Result<ServerHandle> {
+    Server::new(config, factory).start().await
+}
+
+struct SuperviseArgs<R: AsyncRuntime> {
+    runtime: R,
+    listener: R::Listener,
     config: ServerConfig,
     factory: Arc<dyn OracleBackendFactory>,
     tls_acceptor: Option<TlsAcceptor>,
     state: Arc<ServerState>,
-    permits: Option<Arc<tokio::sync::Semaphore>>,
-    control_rx: tokio::sync::mpsc::UnboundedReceiver<Control>,
+    permits: Option<Arc<async_lock::Semaphore>>,
+    control_rx: async_channel::Receiver<Control>,
 }
 
-/// The supervisor owns the listening socket, the session JoinSet and the
+/// The supervisor owns the listening socket, the session task set and the
 /// shutdown state machine. Nothing per-connection detaches: every session
-/// task is spawned into the JoinSet and reaped here.
-async fn supervise(args: SuperviseArgs) -> ShutdownReport {
+/// task is spawned into the set and reaped here.
+async fn supervise<R: AsyncRuntime>(args: SuperviseArgs<R>) -> ShutdownReport {
     let SuperviseArgs {
+        runtime,
         listener,
         config,
         factory,
         tls_acceptor,
         state,
         permits,
-        mut control_rx,
+        control_rx,
     } = args;
     let mut listener = Some(listener);
-    let mut tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+    let mut tasks: FuturesUnordered<R::JoinHandle<Result<()>>> = FuturesUnordered::new();
     let mut accepting = true;
-    let mut shutdown_deadline: Option<tokio::time::Instant> = None;
+    let mut control_closed = false;
+    let mut shutdown_deadline: Option<Instant> = None;
     let mut report = ShutdownReport::default();
     let mut accept_backoff = Duration::ZERO;
 
@@ -511,10 +607,46 @@ async fn supervise(args: SuperviseArgs) -> ShutdownReport {
         if draining && tasks.is_empty() {
             break;
         }
-        tokio::select! {
-            control = control_rx.recv() => {
+        enum SuperviseEvent<S> {
+            Control(std::result::Result<Control, async_channel::RecvError>),
+            Joined(Option<std::result::Result<Result<()>, TaskJoinError>>),
+            Deadline,
+            Accepted(std::io::Result<(S, std::net::SocketAddr)>),
+        }
+        let event = {
+            let ctrl_fut = if !control_closed {
+                control_rx.recv().fuse()
+            } else {
+                Fuse::terminated()
+            };
+            let join_fut = if !tasks.is_empty() {
+                tasks.next().fuse()
+            } else {
+                Fuse::terminated()
+            };
+            let deadline_fut = match shutdown_deadline {
+                Some(deadline) => runtime
+                    .sleep(deadline.saturating_duration_since(Instant::now()))
+                    .fuse(),
+                None => Fuse::terminated(),
+            };
+            let accept_fut = match &listener {
+                Some(l) if accepting => l.accept().fuse(),
+                _ => Fuse::terminated(),
+            };
+            futures_util::pin_mut!(ctrl_fut, join_fut, deadline_fut, accept_fut);
+            futures_util::select_biased! {
+                c = ctrl_fut => SuperviseEvent::Control(c),
+                j = join_fut => SuperviseEvent::Joined(j),
+                _ = deadline_fut => SuperviseEvent::Deadline,
+                a = accept_fut => SuperviseEvent::Accepted(a),
+            }
+        };
+
+        match event {
+            SuperviseEvent::Control(control) => {
                 let grace = match control {
-                    Some(Control::StopAccepting) => {
+                    Ok(Control::StopAccepting) => {
                         accepting = false;
                         // Dropping the socket makes the OS refuse new
                         // connections outright instead of leaving them in
@@ -523,15 +655,22 @@ async fn supervise(args: SuperviseArgs) -> ShutdownReport {
                         info!("admission closed; existing sessions continue");
                         continue;
                     }
-                    Some(Control::Shutdown(grace)) => grace,
+                    Ok(Control::Shutdown(grace)) => grace,
                     // Control channel closed: every handle is gone.
-                    None => Duration::ZERO,
+                    Err(_) => {
+                        control_closed = true;
+                        Duration::ZERO
+                    }
                 };
                 accepting = false;
                 drop(listener.take());
                 if shutdown_deadline.is_none() {
-                    shutdown_deadline = Some(tokio::time::Instant::now() + grace);
-                    info!(grace_ms = grace.as_millis() as u64, sessions = tasks.len(), "shutdown requested");
+                    shutdown_deadline = Some(Instant::now() + grace);
+                    info!(
+                        grace_ms = grace.as_millis() as u64,
+                        sessions = tasks.len(),
+                        "shutdown requested"
+                    );
                     // Co-operative phase: signal every live session.
                     let sessions: Vec<Arc<SessionCancel>> = state
                         .sessions
@@ -545,51 +684,49 @@ async fn supervise(args: SuperviseArgs) -> ShutdownReport {
                     }
                 }
             }
-            joined = tasks.join_next(), if !tasks.is_empty() => {
+            SuperviseEvent::Joined(joined) => {
                 if let Some(outcome) = joined {
                     count_outcome(&mut report, outcome);
                 }
             }
-            _ = async {
-                match shutdown_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            SuperviseEvent::Deadline => {
                 // Grace expired: abort what remains, then reap with one
                 // bounded wait; anything still running after that is counted
                 // as timed out and never claimed as released.
-                info!(remaining = tasks.len(), "shutdown grace elapsed; aborting live sessions");
-                tasks.abort_all();
-                let abort_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                info!(
+                    remaining = tasks.len(),
+                    "shutdown grace elapsed; aborting live sessions"
+                );
+                for handle in tasks.iter_mut() {
+                    handle.abort();
+                }
+                let abort_deadline = Instant::now() + Duration::from_secs(5);
                 while !tasks.is_empty() {
-                    let now = tokio::time::Instant::now();
+                    let now = Instant::now();
                     if now >= abort_deadline {
                         break;
                     }
-                    match tokio::time::timeout(
-                        abort_deadline - now,
-                        tasks.join_next(),
-                    )
-                    .await
-                    {
-                        Ok(Some(outcome)) => count_outcome(&mut report, outcome),
-                        Ok(None) => break,
-                        Err(_) => break,
+                    let next_fut = tasks.next();
+                    let timeout_fut = runtime.sleep(abort_deadline - now);
+                    futures_util::pin_mut!(next_fut, timeout_fut);
+                    match futures_util::future::select(next_fut, timeout_fut).await {
+                        futures_util::future::Either::Left((Some(outcome), _)) => {
+                            count_outcome(&mut report, outcome);
+                        }
+                        futures_util::future::Either::Left((None, _)) => break,
+                        futures_util::future::Either::Right(((), _)) => break,
                     }
                 }
                 report.timed_out = tasks.len() as u64;
                 if report.timed_out > 0 {
-                    warn!(timed_out = report.timed_out, "session tasks outlived the abort wait");
+                    warn!(
+                        timed_out = report.timed_out,
+                        "session tasks outlived the abort wait"
+                    );
                 }
                 break;
             }
-            accepted = async {
-                match &listener {
-                    Some(l) => l.accept().await,
-                    None => std::future::pending().await,
-                }
-            }, if accepting => {
+            SuperviseEvent::Accepted(accepted) => {
                 let (stream, addr) = match accepted {
                     Ok(pair) => {
                         accept_backoff = Duration::ZERO;
@@ -602,7 +739,7 @@ async fn supervise(args: SuperviseArgs) -> ShutdownReport {
                         } else {
                             (accept_backoff * 2).min(Duration::from_millis(500))
                         };
-                        tokio::time::sleep(accept_backoff).await;
+                        runtime.sleep(accept_backoff).await;
                         continue;
                     }
                 };
@@ -610,9 +747,9 @@ async fn supervise(args: SuperviseArgs) -> ShutdownReport {
                 // connection is refused (dropped) exactly as the historical
                 // wire contract required, and no detached task ever exists.
                 let permit = match &permits {
-                    Some(sem) => match sem.clone().try_acquire_owned() {
-                        Ok(permit) => Some(permit),
-                        Err(_) => {
+                    Some(sem) => match sem.try_acquire_arc() {
+                        Some(permit) => Some(permit),
+                        None => {
                             warn!(%addr, "session limit reached; refusing connection");
                             drop(stream);
                             continue;
@@ -622,7 +759,7 @@ async fn supervise(args: SuperviseArgs) -> ShutdownReport {
                 };
                 let session_id = state.next_id.fetch_add(1, Ordering::Relaxed);
                 state.accepted_total.fetch_add(1, Ordering::Relaxed);
-                if let Err(error) = SockRef::from(&stream).set_keepalive(true) {
+                if let Err(error) = runtime.set_keepalive(&stream, true) {
                     warn!(session_id, %addr, %error, "could not enable TCP keepalive");
                 }
                 info!(session_id, %addr, "new connection");
@@ -642,38 +779,50 @@ async fn supervise(args: SuperviseArgs) -> ShutdownReport {
                 let acceptor = tls_acceptor.clone();
                 let conn_factory = factory.clone();
                 let registry = state.clone();
-                tasks.spawn(
-                    async move {
-                        // The permit is held through handshake, login, cursor
-                        // cleanup and final session release.
-                        let _permit = permit;
-                        let handler = run_connection(
-                            stream, acceptor, session_id, addr, conn_config, conn_factory,
-                        );
-                        let outcome = tokio::select! {
-                            outcome = handler => outcome,
-                            _ = cancel.cancelled() => {
-                                info!(session_id, "session cancelled by shutdown");
-                                Ok(())
+                let conn_runtime = runtime.clone();
+                tasks.push(
+                    runtime.spawn(
+                        async move {
+                            // The permit is held through handshake, login, cursor
+                            // cleanup and final session release.
+                            let _permit = permit;
+                            let handler = run_connection(
+                                conn_runtime,
+                                stream,
+                                acceptor,
+                                session_id,
+                                addr,
+                                conn_config,
+                                conn_factory,
+                            )
+                            .fuse();
+                            let cancel_fut = cancel.cancelled().fuse();
+                            futures_util::pin_mut!(handler, cancel_fut);
+                            let outcome = futures_util::select_biased! {
+                                outcome = handler => outcome,
+                                _ = cancel_fut => {
+                                    info!(session_id, "session cancelled by shutdown");
+                                    Ok(())
+                                }
+                            };
+                            registry
+                                .sessions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&session_id);
+                            match &outcome {
+                                Err(Error::Io(e))
+                                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                                {
+                                    debug!("connection closed before any TNS packet: {}", e)
+                                }
+                                Err(e) => warn!("connection handler error: {}", e),
+                                Ok(()) => {}
                             }
-                        };
-                        registry
-                            .sessions
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&session_id);
-                        match &outcome {
-                            Err(Error::Io(e))
-                                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                            {
-                                debug!("connection closed before any TNS packet: {}", e)
-                            }
-                            Err(e) => warn!("connection handler error: {}", e),
-                            Ok(()) => {}
+                            outcome
                         }
-                        outcome
-                    }
-                    .instrument(info_span!("oracle_session", session_id, %addr)),
+                        .instrument(info_span!("oracle_session", session_id, %addr)),
+                    ),
                 );
             }
         }
@@ -684,7 +833,7 @@ async fn supervise(args: SuperviseArgs) -> ShutdownReport {
 
 fn count_outcome(
     report: &mut ShutdownReport,
-    outcome: std::result::Result<Result<()>, tokio::task::JoinError>,
+    outcome: std::result::Result<Result<()>, TaskJoinError>,
 ) {
     match outcome {
         Ok(Ok(())) => report.drained += 1,
@@ -697,8 +846,9 @@ fn count_outcome(
     }
 }
 
-async fn run_connection(
-    stream: tokio::net::TcpStream,
+async fn run_connection<R: AsyncRuntime>(
+    runtime: R,
+    stream: R::Stream,
     acceptor: Option<TlsAcceptor>,
     session_id: u64,
     addr: std::net::SocketAddr,
@@ -710,7 +860,7 @@ async fn run_connection(
         return match acceptor.accept(stream).await {
             Ok(tls) => {
                 handle_connection(
-                    crate::tns::TnsStream::new_tls(tls),
+                    crate::tns::TnsStream::new_tls(tls, runtime),
                     session_id,
                     addr,
                     config,
@@ -727,7 +877,7 @@ async fn run_connection(
     #[cfg(not(feature = "tcps"))]
     let _ = acceptor;
     handle_connection(
-        crate::tns::TnsStream::new(stream),
+        crate::tns::TnsStream::new(stream, runtime),
         session_id,
         addr,
         config,
@@ -737,6 +887,7 @@ async fn run_connection(
 }
 
 /// Resolves when the process receives SIGINT (Ctrl-C) or, on Unix, SIGTERM.
+#[cfg(feature = "runtime-tokio")]
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -889,8 +1040,8 @@ impl BufferedCursor {
     }
 }
 
-async fn handle_connection(
-    mut tns: TnsStream,
+async fn handle_connection<R: AsyncRuntime>(
+    mut tns: TnsStream<R>,
     session_id: u64,
     peer_addr: std::net::SocketAddr,
     config: ServerConfig,
@@ -914,7 +1065,7 @@ async fn handle_connection(
     // W1.1: absolute pre-login budget. A slow-drip client resetting the idle
     // timeout with one byte at a time still cannot stretch authentication
     // past this deadline.
-    tns.set_deadline(Some(tokio::time::Instant::now() + config.handshake_timeout));
+    tns.set_deadline(Some(Instant::now() + config.handshake_timeout));
 
     // 1. Read CONNECT. A real Oracle listener answers the first CONNECT with a
     // bare RESEND (packet type 11, header only) and reads the CONNECT again
@@ -1776,7 +1927,7 @@ async fn handle_connection(
                     // other drivers get the explicit error rather than a
                     // silent drop — exactly the legacy gate.
                     let returning = wire::split_returning_into(&execute.sql);
-                    if returning.is_some() && !(response_completion && !newer_describe_framing) {
+                    if returning.is_some() && (!response_completion || newer_describe_framing) {
                         write_error_response(
                             &mut tns,
                             &hooks,
@@ -1879,7 +2030,9 @@ async fn handle_connection(
                                 rows_affected: Some(*affected),
                             });
                         }
-                        Ok(crate::contract::Reply::Rows(_) | crate::contract::Reply::Plsql { .. }) => {
+                        Ok(
+                            crate::contract::Reply::Rows(_) | crate::contract::Reply::Plsql { .. },
+                        ) => {
                             hooks.emit(crate::events::ServerEvent::Execute {
                                 connection_id: session_id,
                                 statement_id: statement_seq,
@@ -1940,10 +2093,7 @@ async fn handle_connection(
                                 &mut tns,
                                 session.as_ref(),
                                 &hooks,
-                                cur.pull_capped(
-                                    batch,
-                                    config.max_pending_output_bytes,
-                                ),
+                                cur.pull_capped(batch, config.max_pending_output_bytes),
                             )
                             .await?
                             {
@@ -2062,7 +2212,10 @@ async fn handle_connection(
                             };
                             tns.write_packet(PacketType::Data, &resp).await?;
                         }
-                        Ok(crate::contract::Reply::Plsql { bind_count, outputs }) => {
+                        Ok(crate::contract::Reply::Plsql {
+                            bind_count,
+                            outputs,
+                        }) => {
                             // PL/SQL anonymous block with OUT binds. Scalar
                             // values are already Oracle-encoded; cursor outputs
                             // are registered as live server cursors here — the
@@ -2103,7 +2256,12 @@ async fn handle_connection(
                                         let id = oci_next_cursor_id;
                                         oci_next_cursor_id =
                                             oci_next_cursor_id.wrapping_add(1).max(3);
-                                        cursor_outputs.push((slot, id, cur.columns().to_vec(), cur));
+                                        cursor_outputs.push((
+                                            slot,
+                                            id,
+                                            cur.columns().to_vec(),
+                                            cur,
+                                        ));
                                     }
                                 }
                             }
@@ -2131,10 +2289,13 @@ async fn handle_connection(
                                 wire_outputs.push((*slot, wire::PlsqlOutWire::Scalar(encoded)));
                             }
                             for (slot, id, columns, _) in &cursor_outputs {
-                                wire_outputs.push((*slot, wire::PlsqlOutWire::Cursor {
-                                    columns,
-                                    cursor_id: *id,
-                                }));
+                                wire_outputs.push((
+                                    *slot,
+                                    wire::PlsqlOutWire::Cursor {
+                                        columns,
+                                        cursor_id: *id,
+                                    },
+                                ));
                             }
                             wire_outputs.sort_by_key(|(slot, _)| *slot);
                             let response = wire::build_plsql_response(
@@ -2207,10 +2368,7 @@ async fn handle_connection(
                                 &mut tns,
                                 session.as_ref(),
                                 &hooks,
-                                cur.pull_capped(
-                                    batch,
-                                    config.max_pending_output_bytes,
-                                ),
+                                cur.pull_capped(batch, config.max_pending_output_bytes),
                             )
                             .await?
                             {
@@ -2504,8 +2662,8 @@ fn warn_backend_error(session_id: u64, operation: &str, translated_sql: &str, er
     );
 }
 
-async fn backend_connect_error(
-    tns: &mut TnsStream,
+async fn backend_connect_error<R: AsyncRuntime>(
+    tns: &mut TnsStream<R>,
     error: Error,
     response_completion: bool,
     newer_describe_framing: bool,
@@ -2534,13 +2692,13 @@ async fn backend_connect_error(
 /// for `fut` to unwind (it will surface SQLSTATE `57014` → ORA-01013). The
 /// marker is acknowledged per protocol. An `Err` return is a client I/O error
 /// and should tear the session down.
-async fn race_break<T>(
-    tns: &mut TnsStream,
+async fn race_break<R: AsyncRuntime, T>(
+    tns: &mut TnsStream<R>,
     session: &dyn crate::contract::BackendSession,
     hooks: &HookState,
     fut: impl std::future::Future<Output = T>,
 ) -> Result<T> {
-    tokio::pin!(fut);
+    futures_util::pin_mut!(fut);
     // Pipelined non-marker packets read while racing the statement. They are
     // returned to the stream — in original order — on every exit path, so
     // the next statement dispatch observes them exactly as if they had
@@ -2553,25 +2711,38 @@ async fn race_break<T>(
     result
 }
 
-async fn race_break_inner<T>(
-    tns: &mut TnsStream,
+async fn race_break_inner<R: AsyncRuntime, T>(
+    tns: &mut TnsStream<R>,
     session: &dyn crate::contract::BackendSession,
     hooks: &HookState,
     buffered: &mut Vec<Packet>,
     fut: &mut std::pin::Pin<&mut impl std::future::Future<Output = T>>,
 ) -> Result<T> {
     loop {
-        tokio::select! {
-            biased;
-            out = &mut *fut => return Ok(out),
-            pkt = tns.read_packet() => match pkt {
+        enum RaceEvent<T> {
+            Done(T),
+            Packet(Result<Packet>),
+        }
+        let event = {
+            let fut_branch = (&mut *fut).fuse();
+            let read_branch = tns.read_packet().fuse();
+            futures_util::pin_mut!(fut_branch, read_branch);
+            futures_util::select_biased! {
+                out = fut_branch => RaceEvent::Done(out),
+                pkt = read_branch => RaceEvent::Packet(pkt),
+            }
+        };
+        match event {
+            RaceEvent::Done(out) => return Ok(out),
+            RaceEvent::Packet(pkt) => match pkt {
                 Ok(p) if p.packet_type == PacketType::Marker => {
                     warn!("client break received; cancelling backend statement");
                     hooks.emit(crate::events::ServerEvent::Cancel {
                         connection_id: hooks.connection_id,
                     });
                     session.cancel().await;
-                    tns.write_packet(PacketType::Marker, &[0x02, 0x00, 0x02]).await?;
+                    tns.write_packet(PacketType::Marker, &[0x02, 0x00, 0x02])
+                        .await?;
                 }
                 Ok(p) => {
                     // A pipelining client may already have sent its next
@@ -2584,7 +2755,7 @@ async fn race_break_inner<T>(
                     buffered.push(p);
                 }
                 Err(e) => return Err(e),
-            }
+            },
         }
     }
 }
@@ -2605,8 +2776,8 @@ async fn race_break_inner<T>(
 /// re-drives (its thin path and oracle-rs accept it fine). Left as a known
 /// gap — see `build_timeout_error_response_oci`.
 #[allow(clippy::too_many_arguments)]
-async fn write_error_response(
-    tns: &mut TnsStream,
+async fn write_error_response<R: AsyncRuntime>(
+    tns: &mut TnsStream<R>,
     hooks: &HookState,
     oci_dialect: bool,
     response_completion: bool,
@@ -2830,8 +3001,10 @@ fn oracle_error_for_pos(error: &Error) -> (u32, String, u16) {
 mod tests {
     use super::*;
 
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
     struct NoFactory;
 
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
     #[async_trait::async_trait]
     impl OracleBackendFactory for NoFactory {
         async fn open_typed_session(
@@ -2842,51 +3015,87 @@ mod tests {
         }
     }
 
-    /// TLS configuration surface: with `tcps` a mismatched pair is rejected;
-    /// without the feature any TLS configuration is rejected explicitly.
-    #[cfg(not(feature = "tcps"))]
-    #[tokio::test]
-    async fn tls_configuration_is_rejected_without_the_tcps_feature() {
-        let factory: Arc<dyn OracleBackendFactory> = Arc::new(NoFactory);
-        let config = ServerConfig {
-            tls_cert: Some(std::path::PathBuf::from("cert.pem")),
-            tls_key: Some(std::path::PathBuf::from("key.pem")),
-            ..Default::default()
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let error = match Server::new(config, factory)
-            .start_with_listener(listener)
-            .await
-        {
-            Err(e) => e,
-            Ok(_) => panic!("TLS must be rejected without the tcps feature"),
-        };
-        assert!(
-            error.to_string().contains("tcps"),
-            "error names the missing feature: {error}"
-        );
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    fn block_on_test<F: std::future::Future<Output = ()>>(fut: F) {
+        #[cfg(feature = "runtime-tokio")]
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut);
+        #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+        smol::block_on(fut);
     }
 
-    #[tokio::test]
-    async fn mismatched_tls_pair_is_rejected_in_every_build() {
-        let factory: Arc<dyn OracleBackendFactory> = Arc::new(NoFactory);
-        let config = ServerConfig {
-            tls_cert: Some(std::path::PathBuf::from("cert.pem")),
-            tls_key: None,
-            ..Default::default()
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let error = match Server::new(config, factory)
-            .start_with_listener(listener)
-            .await
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    async fn start_bound(
+        config: ServerConfig,
+        factory: Arc<dyn OracleBackendFactory>,
+        addr: &str,
+    ) -> Result<ServerHandle> {
+        #[cfg(feature = "runtime-tokio")]
         {
-            Err(e) => e,
-            Ok(_) => panic!("a cert without a key must be rejected"),
-        };
-        assert!(
-            error.to_string().contains("tls-key"),
-            "error explains the pairing: {error}"
-        );
+            let rt = crate::runtime::TokioRuntime;
+            let listener = rt.bind(addr).await?;
+            Server::new(config, factory)
+                .start_with_listener_and_runtime(listener, rt)
+                .await
+        }
+        #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+        {
+            let rt = crate::runtime::SmolRuntime;
+            let listener = rt.bind(addr).await?;
+            Server::new(config, factory)
+                .start_with_listener_and_runtime(listener, rt)
+                .await
+        }
+    }
+
+    /// TLS configuration surface: with `tcps` a mismatched pair is rejected;
+    /// without the feature any TLS configuration is rejected explicitly.
+    #[cfg(all(
+        not(feature = "tcps"),
+        any(feature = "runtime-tokio", feature = "runtime-smol")
+    ))]
+    #[test]
+    fn tls_configuration_is_rejected_without_the_tcps_feature() {
+        block_on_test(async {
+            let factory: Arc<dyn OracleBackendFactory> = Arc::new(NoFactory);
+            let config = ServerConfig {
+                tls_cert: Some(std::path::PathBuf::from("cert.pem")),
+                tls_key: Some(std::path::PathBuf::from("key.pem")),
+                ..Default::default()
+            };
+            let error = match start_bound(config, factory, "127.0.0.1:0").await {
+                Err(e) => e,
+                Ok(_) => panic!("TLS must be rejected without the tcps feature"),
+            };
+            assert!(
+                error.to_string().contains("tcps"),
+                "error names the missing feature: {error}"
+            );
+        });
+    }
+
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    #[test]
+    fn mismatched_tls_pair_is_rejected_in_every_build() {
+        block_on_test(async {
+            let factory: Arc<dyn OracleBackendFactory> = Arc::new(NoFactory);
+            let config = ServerConfig {
+                tls_cert: Some(std::path::PathBuf::from("cert.pem")),
+                tls_key: None,
+                ..Default::default()
+            };
+            let error = match start_bound(config, factory, "127.0.0.1:0").await {
+                Err(e) => e,
+                Ok(_) => panic!("a cert without a key must be rejected"),
+            };
+            assert!(
+                error.to_string().contains("tls-key"),
+                "error explains the pairing: {error}"
+            );
+        });
     }
 
     #[test]
@@ -2989,105 +3198,130 @@ mod budget_tests {
         }))
     }
 
+    fn poll_ready<F: std::future::Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        fn no_op(_: *const ()) {}
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("VecCursor future unexpectedly returned Pending"),
+        }
+    }
+
     /// W1.1: byte-capped pulling stops at row boundaries — every pulled row
     /// is whole, rows never pulled stay in the cursor for the next batch.
-    #[tokio::test]
-    async fn byte_capped_pull_segments_at_row_boundaries() {
-        // 100 rows of 1KiB each; budget of 10KiB must admit roughly 10 rows,
-        // never fractional rows, never the whole set.
-        let mut cur = buffered((0..100).map(|_| row_of(1024)).collect());
-        let first = cur.pull_capped(100, 10 * 1024).await.unwrap();
-        assert!(
-            first.len() <= 10,
-            "10KiB budget never overshoots: at most 10 rows of 1025 bytes, got {}",
-            first.len()
-        );
-        assert!(!first.is_empty(), "at least one row always delivered");
-        assert!(
-            first.iter().all(|r| r[0].as_ref().unwrap().len() == 1024),
-            "rows are never truncated"
-        );
-        // The rows not delivered are still in the cursor — exact conservation.
-        let mut rest = Vec::new();
-        while !cur.is_exhausted() {
-            let piece = cur.pull_capped(100, usize::MAX).await.unwrap();
-            assert!(!piece.is_empty(), "non-exhausted cursor always yields");
-            rest.extend(piece);
-        }
-        assert_eq!(first.len() + rest.len(), 100, "no row lost or duplicated");
+    #[test]
+    fn byte_capped_pull_segments_at_row_boundaries() {
+        poll_ready(async {
+            // 100 rows of 1KiB each; budget of 10KiB must admit roughly 10 rows,
+            // never fractional rows, never the whole set.
+            let mut cur = buffered((0..100).map(|_| row_of(1024)).collect());
+            let first = cur.pull_capped(100, 10 * 1024).await.unwrap();
+            assert!(
+                first.len() <= 10,
+                "10KiB budget never overshoots: at most 10 rows of 1025 bytes, got {}",
+                first.len()
+            );
+            assert!(!first.is_empty(), "at least one row always delivered");
+            assert!(
+                first.iter().all(|r| r[0].as_ref().unwrap().len() == 1024),
+                "rows are never truncated"
+            );
+            // The rows not delivered are still in the cursor — exact conservation.
+            let mut rest = Vec::new();
+            while !cur.is_exhausted() {
+                let piece = cur.pull_capped(100, usize::MAX).await.unwrap();
+                assert!(!piece.is_empty(), "non-exhausted cursor always yields");
+                rest.extend(piece);
+            }
+            assert_eq!(first.len() + rest.len(), 100, "no row lost or duplicated");
+        });
     }
 
     /// G EOF protocol: the byte budget is exact. Many narrow rows followed by
     /// large rows — the first large row crossing the budget is retained, not
     /// sent, and heads the next fetch.
-    #[tokio::test]
-    async fn excess_row_is_retained_not_sent() {
-        // 10 narrow rows of 100 bytes (101 with framing) then a 5KiB row.
-        let mut source: Vec<Vec<Option<Vec<u8>>>> =
-            (0..10).map(|_| row_of(100)).collect();
-        source.push(row_of(5120));
-        source.push(row_of(100));
-        let mut cur = buffered(source);
-        // Budget covering exactly the 10 narrow rows: 10 * 101 = 1010.
-        let first = cur.pull_capped(100, 1010).await.unwrap();
-        assert_eq!(first.len(), 10, "exactly the narrow rows fit");
-        assert!(
-            first.iter().all(|r| r[0].as_ref().unwrap().len() == 100),
-            "no large row sneaks into the capped batch"
-        );
-        assert!(!cur.is_exhausted(), "retained rows mean more data");
-        // Next fetch: the big row heads it, followed by the trailing narrow
-        // row under a fresh budget.
-        let second = cur.pull_capped(100, usize::MAX).await.unwrap();
-        assert_eq!(second.len(), 2);
-        assert_eq!(second[0][0].as_ref().unwrap().len(), 5120);
-        assert_eq!(second[1][0].as_ref().unwrap().len(), 100);
-        assert!(cur.is_exhausted(), "everything delivered");
+    #[test]
+    fn excess_row_is_retained_not_sent() {
+        poll_ready(async {
+            // 10 narrow rows of 100 bytes (101 with framing) then a 5KiB row.
+            let mut source: Vec<Vec<Option<Vec<u8>>>> = (0..10).map(|_| row_of(100)).collect();
+            source.push(row_of(5120));
+            source.push(row_of(100));
+            let mut cur = buffered(source);
+            // Budget covering exactly the 10 narrow rows: 10 * 101 = 1010.
+            let first = cur.pull_capped(100, 1010).await.unwrap();
+            assert_eq!(first.len(), 10, "exactly the narrow rows fit");
+            assert!(
+                first.iter().all(|r| r[0].as_ref().unwrap().len() == 100),
+                "no large row sneaks into the capped batch"
+            );
+            assert!(!cur.is_exhausted(), "retained rows mean more data");
+            // Next fetch: the big row heads it, followed by the trailing narrow
+            // row under a fresh budget.
+            let second = cur.pull_capped(100, usize::MAX).await.unwrap();
+            assert_eq!(second.len(), 2);
+            assert_eq!(second[0][0].as_ref().unwrap().len(), 5120);
+            assert_eq!(second[1][0].as_ref().unwrap().len(), 100);
+            assert!(cur.is_exhausted(), "everything delivered");
+        });
     }
 
     /// Exact boundary: rows whose cumulative cost equals the budget are all
     /// delivered; the following row waits for the next fetch.
-    #[tokio::test]
-    async fn exact_budget_boundary_is_inclusive() {
-        let mut cur = buffered(vec![row_of(99), row_of(99), row_of(99)]);
-        // Each row costs 100 (99 + 1 framing). Budget 200 admits exactly two.
-        let first = cur.pull_capped(100, 200).await.unwrap();
-        assert_eq!(first.len(), 2, "boundary-inclusive rows delivered");
-        assert!(!cur.is_exhausted());
-        let second = cur.pull_capped(100, 200).await.unwrap();
-        assert_eq!(second.len(), 1);
-        assert!(cur.is_exhausted());
+    #[test]
+    fn exact_budget_boundary_is_inclusive() {
+        poll_ready(async {
+            let mut cur = buffered(vec![row_of(99), row_of(99), row_of(99)]);
+            // Each row costs 100 (99 + 1 framing). Budget 200 admits exactly two.
+            let first = cur.pull_capped(100, 200).await.unwrap();
+            assert_eq!(first.len(), 2, "boundary-inclusive rows delivered");
+            assert!(!cur.is_exhausted());
+            let second = cur.pull_capped(100, 200).await.unwrap();
+            assert_eq!(second.len(), 1);
+            assert!(cur.is_exhausted());
+        });
     }
 
     /// A single row larger than the budget is delivered whole: row
     /// boundaries are the only valid segmentation points.
-    #[tokio::test]
-    async fn oversized_row_is_delivered_whole() {
-        let mut cur = buffered(vec![row_of(5 * 1024 * 1024), row_of(10)]);
-        let batch = cur.pull_capped(10, 1024).await.unwrap();
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0][0].as_ref().unwrap().len(), 5 * 1024 * 1024);
-        // The oversized row also never carries a second row along with it.
-        assert!(!cur.is_exhausted());
-        let rest = cur.pull_capped(10, 1024).await.unwrap();
-        assert_eq!(rest.len(), 1);
-        assert_eq!(rest[0][0].as_ref().unwrap().len(), 10);
+    #[test]
+    fn oversized_row_is_delivered_whole() {
+        poll_ready(async {
+            let mut cur = buffered(vec![row_of(5 * 1024 * 1024), row_of(10)]);
+            let batch = cur.pull_capped(10, 1024).await.unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0][0].as_ref().unwrap().len(), 5 * 1024 * 1024);
+            // The oversized row also never carries a second row along with it.
+            assert!(!cur.is_exhausted());
+            let rest = cur.pull_capped(10, 1024).await.unwrap();
+            assert_eq!(rest.len(), 1);
+            assert_eq!(rest[0][0].as_ref().unwrap().len(), 10);
+        });
     }
 
     /// An oversized row arriving mid-stream does not starve the fetch: the
     /// rows before it are delivered first, then it goes whole and alone.
-    #[tokio::test]
-    async fn oversized_row_mid_stream_goes_alone() {
-        let mut cur = buffered(vec![row_of(10), row_of(4096), row_of(10)]);
-        let first = cur.pull_capped(10, 1024).await.unwrap();
-        assert_eq!(first.len(), 1, "only the narrow row fits before the giant");
-        assert_eq!(first[0][0].as_ref().unwrap().len(), 10);
-        let second = cur.pull_capped(10, 1024).await.unwrap();
-        assert_eq!(second.len(), 1, "giant row delivered alone");
-        assert_eq!(second[0][0].as_ref().unwrap().len(), 4096);
-        let third = cur.pull_capped(10, 1024).await.unwrap();
-        assert_eq!(third.len(), 1);
-        assert!(cur.is_exhausted());
+    #[test]
+    fn oversized_row_mid_stream_goes_alone() {
+        poll_ready(async {
+            let mut cur = buffered(vec![row_of(10), row_of(4096), row_of(10)]);
+            let first = cur.pull_capped(10, 1024).await.unwrap();
+            assert_eq!(first.len(), 1, "only the narrow row fits before the giant");
+            assert_eq!(first[0][0].as_ref().unwrap().len(), 10);
+            let second = cur.pull_capped(10, 1024).await.unwrap();
+            assert_eq!(second.len(), 1, "giant row delivered alone");
+            assert_eq!(second[0][0].as_ref().unwrap().len(), 4096);
+            let third = cur.pull_capped(10, 1024).await.unwrap();
+            assert_eq!(third.len(), 1);
+            assert!(cur.is_exhausted());
+        });
     }
 
     #[test]

@@ -21,7 +21,7 @@ use crate::wire::BindValue;
 pub struct CancelToken {
     generation: Arc<AtomicU64>,
     cancelled: Arc<AtomicU64>,
-    notify: Arc<tokio::sync::Notify>,
+    notify: Arc<event_listener::Event>,
 }
 
 impl Default for CancelToken {
@@ -29,7 +29,7 @@ impl Default for CancelToken {
         Self {
             generation: Arc::new(AtomicU64::new(0)),
             cancelled: Arc::new(AtomicU64::new(0)),
-            notify: Arc::new(tokio::sync::Notify::new()),
+            notify: Arc::new(event_listener::Event::new()),
         }
     }
 }
@@ -51,7 +51,7 @@ impl CancelToken {
     pub fn cancel(&self) {
         let generation = self.generation.load(Ordering::SeqCst);
         self.cancelled.store(generation, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        self.notify.notify(usize::MAX);
     }
 
     /// Is the current generation cancelled?
@@ -62,10 +62,16 @@ impl CancelToken {
     /// Wait until cancellation is signalled. Returns immediately if the
     /// current generation is already cancelled.
     pub async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let listener = self.notify.listen();
+            if self.is_cancelled() {
+                return;
+            }
+            listener.await;
         }
-        self.notify.notified().await;
     }
 }
 
@@ -166,7 +172,10 @@ impl std::fmt::Debug for Reply {
                 .field("affected", affected)
                 .field("rows", &by_row.len())
                 .finish(),
-            Reply::Plsql { bind_count, outputs } => f
+            Reply::Plsql {
+                bind_count,
+                outputs,
+            } => f
                 .debug_struct("Plsql")
                 .field("bind_count", bind_count)
                 .field("outputs", &outputs.len())
@@ -254,20 +263,41 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn cancelled_waiters_wake() {
-        let token = CancelToken::new();
-        token.arm();
-        let waiter = token.clone();
-        let handle = tokio::spawn(async move {
-            waiter.cancelled().await;
-        });
-        tokio::task::yield_now().await;
-        token.cancel();
-        tokio::time::timeout(std::time::Duration::from_secs(1), handle)
-            .await
-            .expect("waiter must wake on cancel")
-            .unwrap();
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    #[test]
+    fn cancelled_waiters_wake() {
+        use crate::runtime::AsyncRuntime;
+        let fut = async {
+            let token = CancelToken::new();
+            token.arm();
+            let waiter = token.clone();
+            #[cfg(feature = "runtime-tokio")]
+            let rt = crate::runtime::TokioRuntime;
+            #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+            let rt = crate::runtime::SmolRuntime;
+
+            let handle = rt.spawn(async move {
+                waiter.cancelled().await;
+            });
+            rt.sleep(std::time::Duration::from_millis(10)).await;
+            token.cancel();
+            let timeout = rt.sleep(std::time::Duration::from_secs(1));
+            futures_util::pin_mut!(handle, timeout);
+            match futures_util::future::select(handle, timeout).await {
+                futures_util::future::Either::Left((res, _)) => res.unwrap(),
+                futures_util::future::Either::Right(((), _)) => {
+                    panic!("waiter must wake on cancel");
+                }
+            }
+        };
+        #[cfg(feature = "runtime-tokio")]
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut);
+        #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+        smol::block_on(fut);
     }
 
     #[test]

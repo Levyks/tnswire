@@ -1,3 +1,5 @@
+#![cfg(feature = "runtime-tokio")]
+
 //! End-to-end proof of the typed W2 contract: a native `BackendSession`
 //! implementation — no transitional bridging — serving real Oracle clients.
 //!

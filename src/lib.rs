@@ -74,6 +74,8 @@
 //!     }
 //! }
 //! # async fn run() -> tnswire::error::Result<()> {
+//! # #[cfg(feature = "runtime-tokio")]
+//! # {
 //! let mut creds = Credentials::default();
 //! creds.insert("scott", "tiger");
 //! let config = ServerConfig {
@@ -83,6 +85,9 @@
 //!     ..Default::default()
 //! };
 //! Server::new(config, Arc::new(MyFactory)).run().await
+//! # }
+//! # #[cfg(not(feature = "runtime-tokio"))]
+//! # Ok(())
 //! # }
 //! ```
 
@@ -96,6 +101,7 @@ pub mod encode;
 pub mod error;
 pub mod events;
 pub mod profile;
+pub mod runtime;
 pub mod server;
 #[cfg(feature = "tcps")]
 pub mod tls;
@@ -106,5 +112,8 @@ pub mod wire;
 pub use backend::{DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor};
 pub use credentials::{CredentialSource, Credentials};
 pub use error::{Error, Result};
-pub use server::{OracleVersion, Server, ServerConfig};
+pub use runtime::{AsyncJoinHandle, AsyncRuntime, AsyncTcpListener, TaskJoinError};
+pub use server::{
+    OracleVersion, Server, ServerConfig, ServerHandle, ShutdownReport, serve_with_runtime,
+};
 pub use wire::{BindValue, ColumnMeta};

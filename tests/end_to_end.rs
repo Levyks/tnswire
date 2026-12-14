@@ -1,3 +1,5 @@
+#![cfg(feature = "runtime-tokio")]
+
 //! End-to-end test: a real Oracle client driver (`oracle-rs`, pure Rust — no
 //! external Oracle or database server involved) against a `tnswire` server
 //! backed by a mock in-memory backend.

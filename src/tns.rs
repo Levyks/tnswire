@@ -1,16 +1,18 @@
+use std::future::Future;
 use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::time::{Duration, timeout};
+use futures_io::{AsyncRead, AsyncWrite};
+use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::buffer::ReadBuffer;
 use crate::error::{Error, Result};
+use crate::runtime::AsyncRuntime;
 
 /// Byte stream the TNS framer reads and writes. Plain TCP or a TLS wrapper.
-pub(crate) trait TnsByteStream: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> TnsByteStream for T {}
+pub(crate) trait TnsByteStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> TnsByteStream for T {}
 
 /// A peer-controlled TNS length must never turn into an unbounded allocation.
 const MAX_TNS_PACKET_SIZE: usize = 64 * 1024 * 1024;
@@ -80,35 +82,50 @@ pub const ADVERTISED_SDU: usize = 65_535;
 /// SDU fast path remains for clients that do fill whole packets.
 const CONTINUATION_WAIT: Duration = Duration::from_millis(250);
 
-enum TnsInner {
-    Plain(TcpStream),
+enum TnsInner<S> {
+    Plain(S),
     Tls(Pin<Box<dyn TnsByteStream>>),
 }
 
-impl TnsInner {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> TnsInner<S> {
+    async fn io_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf).await,
+            Self::Tls(s) => (**s).read(buf).await,
+        }
+    }
+
     async fn io_write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         match self {
-            Self::Plain(s) => {
-                AsyncWriteExt::write_all(s, buf).await?;
-                Ok(())
-            }
-            Self::Tls(s) => {
-                AsyncWriteExt::write_all(&mut **s, buf).await?;
-                Ok(())
-            }
+            Self::Plain(s) => s.write_all(buf).await,
+            Self::Tls(s) => (**s).write_all(buf).await,
         }
     }
 
     async fn io_flush(&mut self) -> std::io::Result<()> {
         match self {
-            Self::Plain(s) => AsyncWriteExt::flush(s).await,
-            Self::Tls(s) => AsyncWriteExt::flush(&mut **s).await,
+            Self::Plain(s) => s.flush().await,
+            Self::Tls(s) => (**s).flush().await,
         }
     }
 }
 
-pub struct TnsStream {
-    inner: TnsInner,
+async fn timeout_with<R: AsyncRuntime, F: Future>(
+    runtime: &R,
+    duration: Duration,
+    fut: F,
+) -> std::result::Result<F::Output, ()> {
+    let sleep = runtime.sleep(duration);
+    futures_util::pin_mut!(fut, sleep);
+    match futures_util::future::select(fut, sleep).await {
+        futures_util::future::Either::Left((out, _)) => Ok(out),
+        futures_util::future::Either::Right(((), _)) => Err(()),
+    }
+}
+
+pub struct TnsStream<R: AsyncRuntime> {
+    inner: TnsInner<R::Stream>,
+    runtime: R,
     mode: SduMode,
     idle_timeout: Option<Duration>,
     /// OCI thick clients frame their Fetch request with the full declared
@@ -122,6 +139,10 @@ pub struct TnsStream {
     /// nothing. Subsequent messages already received simply wait in the
     /// buffer.
     incoming: BytesMut,
+    /// Scratch buffer for one socket read before appending into `incoming`.
+    /// Owned on `TnsStream` so connection futures do not embed 16 KiB on the
+    /// stack and reads remain strictly Safe Rust.
+    scratch: Box<[u8]>,
     /// Complete packets read ahead of their consumer — speculatively during
     /// continuation probing, or mid-statement by `race_break` when a
     /// pipelining client already sent its next request. Dispatched in order
@@ -131,34 +152,41 @@ pub struct TnsStream {
     /// pre-login handshake budget (W1.1). Unlike the idle timeout, which a
     /// slow-drip client resets with every byte, this bounds total time to
     /// login absolutely. Cleared once authentication completes.
-    deadline: Option<tokio::time::Instant>,
+    deadline: Option<Instant>,
 }
 
-impl TnsStream {
-    pub fn new(stream: TcpStream) -> Self {
+const READ_CHUNK: usize = 16 * 1024;
+
+impl<R: AsyncRuntime> TnsStream<R> {
+    pub fn new(stream: R::Stream, runtime: R) -> Self {
         Self {
             inner: TnsInner::Plain(stream),
+            runtime,
             mode: SduMode::Small,
             idle_timeout: None,
             oci_client: false,
             incoming: BytesMut::new(),
+            scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
             pushback: std::collections::VecDeque::new(),
             deadline: None,
         }
     }
 
-    /// Wrap an already-handshaken TLS stream (TCPS). Urgent/OOB bytes are not
-    /// sent on TLS sessions.
-    pub fn new_tls<S>(stream: S) -> Self
+    /// Wrap an already-handshaken TLS stream (TCPS) or any generic
+    /// `AsyncRead + AsyncWrite` byte stream. Urgent/OOB bytes are not sent on
+    /// TLS sessions.
+    pub fn new_tls<S>(stream: S, runtime: R) -> Self
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         Self {
             inner: TnsInner::Tls(Box::pin(stream)),
+            runtime,
             mode: SduMode::Small,
             idle_timeout: None,
             oci_client: false,
             incoming: BytesMut::new(),
+            scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
             pushback: std::collections::VecDeque::new(),
             deadline: None,
         }
@@ -176,12 +204,11 @@ impl TnsStream {
     /// Send a single TCP urgent (out-of-band, `MSG_OOB`) byte. Oracle uses this
     /// to signal an attention / break before an in-band Marker packet; the OCI
     /// client will not accept a mid-call error without it. Best-effort.
-    pub async fn send_urgent_byte(&self, byte: u8) {
-        let TnsInner::Plain(tcp) = &self.inner else {
-            return;
-        };
-        let sock = socket2::SockRef::from(tcp);
-        let _ = sock.send_out_of_band(&[byte]);
+    pub fn send_urgent_byte(&self, byte: u8) -> impl Future<Output = ()> + Send + 'static {
+        if let TnsInner::Plain(tcp) = &self.inner {
+            let _ = self.runtime.send_out_of_band(tcp, byte);
+        }
+        std::future::ready(())
     }
 
     /// Limit how long a peer may leave a partially received TNS frame idle.
@@ -192,7 +219,7 @@ impl TnsStream {
     }
 
     /// Set the absolute pre-login deadline enforced on socket reads (W1.1).
-    pub fn set_deadline(&mut self, deadline: Option<tokio::time::Instant>) {
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
     }
 
@@ -202,53 +229,58 @@ impl TnsStream {
     /// more than one socket segment — anything already sent by the peer for
     /// subsequent messages simply waits in the buffer.
     async fn fill_incoming(&mut self) -> Result<()> {
-        const READ_CHUNK: usize = 16 * 1024;
+        let idle_timeout = self.idle_timeout;
+        let deadline = self.deadline;
+        let runtime = self.runtime.clone();
+        let now = Instant::now();
+        if let Some(dl) = deadline
+            && now >= dl
+        {
+            return Err(Error::Protocol(
+                "TNS handshake did not complete within the configured budget".to_string(),
+            ));
+        }
+
+        let inner = &mut self.inner;
+        let scratch = &mut self.scratch;
+        let incoming = &mut self.incoming;
         let read = async {
-            self.incoming.reserve(READ_CHUNK);
-            // read_buf appends into the buffer's spare capacity in one socket
-            // read; cancellation either completes the read (bytes owned by
-            // the persistent buffer) or consumes nothing.
-            let n = match &mut self.inner {
-                TnsInner::Plain(s) => AsyncReadExt::read_buf(s, &mut self.incoming).await?,
-                TnsInner::Tls(s) => AsyncReadExt::read_buf(&mut **s, &mut self.incoming).await?,
-            };
+            let n = inner.io_read(scratch).await?;
             if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "eof",
                 ));
             }
+            incoming.extend_from_slice(&scratch[..n]);
             Ok(())
         };
-        // Copy the budget fields before constructing the read future: the
-        // inner future mutably borrows the socket/buffer fields, so nothing
-        // else may capture `self`.
-        let idle_timeout = self.idle_timeout;
-        let deadline = self.deadline;
-        let read = async move {
+
+        let read_with_idle = async {
             match idle_timeout {
-                Some(idle_timeout) => match timeout(idle_timeout, read).await {
+                Some(idle) => match timeout_with(&runtime, idle, read).await {
                     Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(error.into()),
-                    Err(_) => Err(Error::Protocol(format!(
+                    Ok(Err(error)) => Err(Error::from(error)),
+                    Err(()) => Err(Error::Protocol(format!(
                         "TNS peer was idle for {} seconds while a packet was incomplete",
-                        idle_timeout.as_secs()
+                        idle.as_secs()
                     ))),
                 },
-                None => {
-                    read.await?;
-                    Ok(())
-                }
+                None => read.await.map_err(Error::from),
             }
         };
+
         match deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, read).await {
-                Ok(result) => result,
-                Err(_) => Err(Error::Protocol(
-                    "TNS handshake did not complete within the configured budget".to_string(),
-                )),
-            },
-            None => read.await,
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(now);
+                match timeout_with(&runtime, remaining, read_with_idle).await {
+                    Ok(result) => result,
+                    Err(()) => Err(Error::Protocol(
+                        "TNS handshake did not complete within the configured budget".to_string(),
+                    )),
+                }
+            }
+            None => read_with_idle.await,
         }
     }
 
@@ -263,13 +295,14 @@ impl TnsStream {
         if self.buffered_bytes_pending() {
             return Ok(true);
         }
-        match timeout(wait, self.fill_incoming()).await {
+        let runtime = self.runtime.clone();
+        match timeout_with(&runtime, wait, self.fill_incoming()).await {
             Ok(Ok(())) => Ok(true),
             // A timeout is inconclusive rather than fatal; EOF means no
             // continuation can ever arrive, which the caller treats as none.
             Ok(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
             Ok(Err(e)) => Err(e),
-            Err(_) => Ok(false),
+            Err(()) => Ok(false),
         }
     }
 
@@ -504,8 +537,9 @@ impl TnsStream {
     /// marker packets, returning as soon as one is not a marker or the read
     /// times out. Never blocks the session for long.
     pub async fn drain_markers(&mut self, max: usize) -> Result<()> {
+        let runtime = self.runtime.clone();
         for _ in 0..max {
-            match timeout(Duration::from_millis(400), self.read_packet()).await {
+            match timeout_with(&runtime, Duration::from_millis(400), self.read_packet()).await {
                 Ok(Ok(pkt)) if pkt.packet_type == PacketType::Marker => continue,
                 _ => break,
             }
@@ -519,8 +553,9 @@ impl TnsStream {
     /// `statement_timeout`) through the exact packet sequence the OCI thick
     /// client accepts when it breaks on its own `call_timeout`.
     pub async fn ack_client_markers(&mut self, max: usize) -> Result<()> {
+        let runtime = self.runtime.clone();
         for _ in 0..max {
-            match timeout(Duration::from_millis(600), self.read_packet()).await {
+            match timeout_with(&runtime, Duration::from_millis(600), self.read_packet()).await {
                 Ok(Ok(pkt)) if pkt.packet_type == PacketType::Marker => {
                     self.write_packet(PacketType::Marker, &[0x02, 0x00, 0x02])
                         .await?;
@@ -702,10 +737,39 @@ pub fn parse_connect_payload(payload: &[u8]) -> Result<(u16, u16, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    use super::TnsStream;
+    use super::{SduMode, packet_length};
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    use crate::error::Error;
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    use crate::runtime::{AsyncRuntime, AsyncTcpListener};
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    use futures_util::io::AsyncWriteExt;
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
     use std::time::Duration;
 
-    use super::{SduMode, TnsStream, packet_length};
-    use crate::error::Error;
+    #[cfg(feature = "runtime-tokio")]
+    async fn connect_tokio(addr: std::net::SocketAddr) -> crate::runtime::TokioTcpStream {
+        crate::runtime::TokioTcpStream::new(tokio::net::TcpStream::connect(addr).await.unwrap())
+    }
+
+    #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+    async fn connect_smol(addr: std::net::SocketAddr) -> smol::net::TcpStream {
+        smol::net::TcpStream::connect(addr).await.unwrap()
+    }
+
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    fn block_on_test<F: std::future::Future<Output = ()>>(fut: F) {
+        #[cfg(feature = "runtime-tokio")]
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut);
+        #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+        smol::block_on(fut);
+    }
 
     #[test]
     fn accepts_legacy_small_header_while_in_large_sdu_mode() {
@@ -721,63 +785,198 @@ mod tests {
         assert_eq!(packet_length(&header, SduMode::Large), (24, false));
     }
 
-    #[tokio::test]
-    async fn joins_ojdbc_sized_data_fragments() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let client = tokio::spawn(async move {
-            let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
-            let first_len = super::ADVERTISED_SDU;
-            let mut first = vec![0u8; first_len];
-            first[0..2].copy_from_slice(&(first_len as u16).to_be_bytes());
-            first[4] = super::PacketType::Data as u8;
-            first[8] = 0x03; // TTC message byte after the DATA flags
-            tokio::io::AsyncWriteExt::write_all(&mut connection, &first)
-                .await
-                .unwrap();
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    #[test]
+    fn joins_ojdbc_sized_data_fragments() {
+        block_on_test(async {
+            #[cfg(feature = "runtime-tokio")]
+            let rt = crate::runtime::TokioRuntime;
+            #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+            let rt = crate::runtime::SmolRuntime;
 
-            let continuation_body = [0x00, 0x00, b'a', b'b', b'c'];
-            let continuation_len = 8 + continuation_body.len();
-            let mut continuation = vec![0u8; continuation_len];
-            continuation[0..2].copy_from_slice(&(continuation_len as u16).to_be_bytes());
-            continuation[4] = super::PacketType::Data as u8;
-            continuation[8..].copy_from_slice(&continuation_body);
-            tokio::io::AsyncWriteExt::write_all(&mut connection, &continuation)
-                .await
-                .unwrap();
+            let listener = rt.bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = rt.spawn(async move {
+                #[cfg(feature = "runtime-tokio")]
+                let mut connection = connect_tokio(address).await;
+                #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+                let mut connection = connect_smol(address).await;
+
+                let first_len = super::ADVERTISED_SDU;
+                let mut first = vec![0u8; first_len];
+                first[0..2].copy_from_slice(&(first_len as u16).to_be_bytes());
+                first[4] = super::PacketType::Data as u8;
+                first[8] = 0x03; // TTC message byte after the DATA flags
+                connection.write_all(&first).await.unwrap();
+                connection.flush().await.unwrap();
+
+                let continuation_body = [0x00, 0x00, b'a', b'b', b'c'];
+                let continuation_len = 8 + continuation_body.len();
+                let mut continuation = vec![0u8; continuation_len];
+                continuation[0..2].copy_from_slice(&(continuation_len as u16).to_be_bytes());
+                continuation[4] = super::PacketType::Data as u8;
+                continuation[8..].copy_from_slice(&continuation_body);
+                connection.write_all(&continuation).await.unwrap();
+                connection.flush().await.unwrap();
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tns = TnsStream::new(stream, rt);
+
+            let packet = tns.read_message().await.unwrap();
+            assert_eq!(packet.payload.len(), super::ADVERTISED_SDU - 8 + 3);
+            assert_eq!(&packet.payload[packet.payload.len() - 3..], b"abc");
+            client.await.unwrap();
         });
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut tns = TnsStream::new(stream);
-
-        let packet = tns.read_message().await.unwrap();
-        assert_eq!(packet.payload.len(), super::ADVERTISED_SDU - 8 + 3);
-        assert_eq!(&packet.payload[packet.payload.len() - 3..], b"abc");
-        client.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn reaps_an_incomplete_idle_packet() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let client = tokio::spawn(async move {
-            let _connection = tokio::net::TcpStream::connect(address).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        });
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut tns = TnsStream::new(stream);
-        tns.set_idle_timeout(Some(Duration::from_millis(10)));
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    #[test]
+    fn reaps_an_incomplete_idle_packet() {
+        block_on_test(async {
+            #[cfg(feature = "runtime-tokio")]
+            let rt = crate::runtime::TokioRuntime;
+            #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+            let rt = crate::runtime::SmolRuntime;
 
-        let error = tns.read_packet().await.unwrap_err();
-        assert!(matches!(error, Error::Protocol(message) if message.contains("idle")));
-        client.await.unwrap();
+            let listener = rt.bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let rt_client = rt;
+            let client = rt.spawn(async move {
+                #[cfg(feature = "runtime-tokio")]
+                let _connection = connect_tokio(address).await;
+                #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+                let _connection = connect_smol(address).await;
+                rt_client.sleep(Duration::from_millis(100)).await;
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tns = TnsStream::new(stream, rt);
+            tns.set_idle_timeout(Some(Duration::from_millis(10)));
+
+            let error = tns.read_packet().await.unwrap_err();
+            assert!(matches!(error, Error::Protocol(message) if message.contains("idle")));
+            client.await.unwrap();
+        });
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "runtime-tokio", feature = "runtime-smol")))]
 mod cancel_safety_tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    /// Runtime-agnostic in-memory byte pipe for cancellation-safety unit tests.
+    struct PipeState {
+        buf: VecDeque<u8>,
+        closed: bool,
+        reader_waker: Option<Waker>,
+    }
+
+    struct PipeReader(Arc<Mutex<PipeState>>);
+    struct PipeWriter(Arc<Mutex<PipeState>>);
+
+    fn memory_pipe() -> (PipeReader, PipeWriter) {
+        let state = Arc::new(Mutex::new(PipeState {
+            buf: VecDeque::new(),
+            closed: false,
+            reader_waker: None,
+        }));
+        (PipeReader(state.clone()), PipeWriter(state))
+    }
+
+    impl AsyncRead for PipeReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut state = self.0.lock().unwrap();
+            if !state.buf.is_empty() {
+                let n = buf.len().min(state.buf.len());
+                for slot in buf.iter_mut().take(n) {
+                    *slot = state.buf.pop_front().unwrap();
+                }
+                return Poll::Ready(Ok(n));
+            }
+            if state.closed {
+                return Poll::Ready(Ok(0));
+            }
+            state.reader_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for PipeReader {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for PipeWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut state = self.0.lock().unwrap();
+            state.buf.extend(buf);
+            if let Some(w) = state.reader_waker.take() {
+                w.wake();
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let mut state = self.0.lock().unwrap();
+            state.closed = true;
+            if let Some(w) = state.reader_waker.take() {
+                w.wake();
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    fn block_on_test<F: std::future::Future<Output = ()>>(fut: F) {
+        #[cfg(feature = "runtime-tokio")]
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut);
+        #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+        smol::block_on(fut);
+    }
+
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    fn test_runtime() -> impl AsyncRuntime {
+        #[cfg(feature = "runtime-tokio")]
+        {
+            crate::runtime::TokioRuntime
+        }
+        #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+        {
+            crate::runtime::SmolRuntime
+        }
+    }
 
     fn noop_waker() -> Waker {
         fn no_op(_: *const ()) {}
@@ -809,103 +1008,105 @@ mod cancel_safety_tests {
     /// W1.2: a read_packet future dropped mid-header consumes nothing —
     /// polling it partially at every header/payload split point, then
     /// dropping, must leave the stream intact for the next read.
-    #[tokio::test]
-    async fn cancelled_read_at_every_split_point_preserves_frame() {
-        for split in 0..20usize {
-            let (a, mut b) = tokio::io::duplex(4096);
-            let mut stream = TnsStream::new_tls(a);
-            let payload = vec![0xAAu8; 12];
-            let frame = data_packet(&payload);
-            // Write only `split` bytes of the frame first.
-            let prefix = split.min(frame.len());
-            tokio::io::AsyncWriteExt::write_all(&mut b, &frame[..prefix])
-                .await
-                .unwrap();
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    #[test]
+    fn cancelled_read_at_every_split_point_preserves_frame() {
+        block_on_test(async {
+            for split in 0..20usize {
+                let (a, mut b) = memory_pipe();
+                let mut stream = TnsStream::new_tls(a, test_runtime());
+                let payload = vec![0xAAu8; 12];
+                let frame = data_packet(&payload);
+                // Write only `split` bytes of the frame first.
+                let prefix = split.min(frame.len());
+                b.write_all(&frame[..prefix]).await.unwrap();
 
-            {
-                let mut fut = Box::pin(stream.read_packet());
-                // Poll once or twice: the future may start filling but must
-                // not complete — the frame is incomplete.
-                let _ = poll_once(&mut fut);
-                drop(fut);
+                {
+                    let mut fut = Box::pin(stream.read_packet());
+                    // Poll once or twice: the future may start filling but must
+                    // not complete — the frame is incomplete.
+                    let _ = poll_once(&mut fut);
+                    drop(fut);
+                }
+                // Complete the frame and read it for real: the decoder must
+                // deliver exactly the original packet regardless of how far the
+                // cancelled future had progressed.
+                b.write_all(&frame[prefix..]).await.unwrap();
+                let packet = stream.read_packet().await.unwrap();
+                assert_eq!(packet.packet_type, PacketType::Data, "split {split}");
+                assert_eq!(packet.payload.as_ref(), payload.as_slice(), "split {split}");
             }
-            // Complete the frame and read it for real: the decoder must
-            // deliver exactly the original packet regardless of how far the
-            // cancelled future had progressed.
-            tokio::io::AsyncWriteExt::write_all(&mut b, &frame[prefix..])
-                .await
-                .unwrap();
-            let packet = stream.read_packet().await.unwrap();
-            assert_eq!(packet.packet_type, PacketType::Data, "split {split}");
-            assert_eq!(packet.payload.as_ref(), payload.as_slice(), "split {split}");
-        }
+        });
     }
 
     /// W1.2: bytes of the next request already sitting in the buffer are
     /// never lost — two concatenated frames arrive as two exact packets.
-    #[tokio::test]
-    async fn buffered_subsequent_packet_survives() {
-        let (a, mut b) = tokio::io::duplex(4096);
-        let mut stream = TnsStream::new_tls(a);
-        let first = data_packet(&[1, 2, 3, 4]);
-        let second = data_packet(&[9, 8, 7]);
-        let mut both = first.clone();
-        both.extend_from_slice(&second);
-        tokio::io::AsyncWriteExt::write_all(&mut b, &both)
-            .await
-            .unwrap();
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    #[test]
+    fn buffered_subsequent_packet_survives() {
+        block_on_test(async {
+            let (a, mut b) = memory_pipe();
+            let mut stream = TnsStream::new_tls(a, test_runtime());
+            let first = data_packet(&[1, 2, 3, 4]);
+            let second = data_packet(&[9, 8, 7]);
+            let mut both = first.clone();
+            both.extend_from_slice(&second);
+            b.write_all(&both).await.unwrap();
 
-        let p1 = stream.read_packet().await.unwrap();
-        assert_eq!(p1.payload.as_ref(), &[1, 2, 3, 4]);
-        let p2 = stream.read_packet().await.unwrap();
-        assert_eq!(p2.payload.as_ref(), &[9, 8, 7]);
+            let p1 = stream.read_packet().await.unwrap();
+            assert_eq!(p1.payload.as_ref(), &[1, 2, 3, 4]);
+            let p2 = stream.read_packet().await.unwrap();
+            assert_eq!(p2.payload.as_ref(), &[9, 8, 7]);
+        });
     }
 
     /// W1.2: fragmented payload delivery — one byte per socket read — still
     /// assembles the exact frame.
-    #[tokio::test]
-    async fn byte_at_a_time_delivery_assembles_frame() {
-        let (a, mut b) = tokio::io::duplex(4096);
-        let mut stream = TnsStream::new_tls(a);
-        let payload: Vec<u8> = (0..40u8).collect();
-        let frame = data_packet(&payload);
-        let writer = tokio::spawn(async move {
-            for byte in frame {
-                tokio::io::AsyncWriteExt::write_all(&mut b, &[byte])
-                    .await
-                    .unwrap();
-                tokio::task::yield_now().await;
-            }
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    #[test]
+    fn byte_at_a_time_delivery_assembles_frame() {
+        block_on_test(async {
+            let rt = test_runtime();
+            let (a, mut b) = memory_pipe();
+            let mut stream = TnsStream::new_tls(a, rt.clone());
+            let payload: Vec<u8> = (0..40u8).collect();
+            let frame = data_packet(&payload);
+            let rt_writer = rt.clone();
+            let writer = rt.spawn(async move {
+                for byte in frame {
+                    b.write_all(&[byte]).await.unwrap();
+                    rt_writer.sleep(Duration::from_millis(1)).await;
+                }
+            });
+            let packet = stream.read_packet().await.unwrap();
+            assert_eq!(packet.payload.as_ref(), payload.as_slice());
+            writer.await.unwrap();
         });
-        let packet = stream.read_packet().await.unwrap();
-        assert_eq!(packet.payload.as_ref(), payload.as_slice());
-        writer.await.unwrap();
     }
 
     /// W1.2: cancelling mid-packet leaves a subsequent COMPLETE packet —
     /// written before the cancellation point — fully decodable, including
     /// when the cancelled future had already consumed part of the first
     /// frame into its own progress.
-    #[tokio::test]
-    async fn cancel_then_complete_packet_decodes_exactly() {
-        let (a, mut b) = tokio::io::duplex(4096);
-        let mut stream = TnsStream::new_tls(a);
-        let payload = vec![0x55u8; 30];
-        let frame = data_packet(&payload);
-        // Write a fragment, start a read, cancel it, then write the rest
-        // plus a second frame.
-        tokio::io::AsyncWriteExt::write_all(&mut b, &frame[..5])
-            .await
-            .unwrap();
-        {
-            let mut fut = Box::pin(stream.read_packet());
-            let _ = poll_once(&mut fut);
-            drop(fut);
-        }
-        tokio::io::AsyncWriteExt::write_all(&mut b, &frame[5..])
-            .await
-            .unwrap();
-        let packet = stream.read_packet().await.unwrap();
-        assert_eq!(packet.payload.as_ref(), payload.as_slice());
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    #[test]
+    fn cancel_then_complete_packet_decodes_exactly() {
+        block_on_test(async {
+            let (a, mut b) = memory_pipe();
+            let mut stream = TnsStream::new_tls(a, test_runtime());
+            let payload = vec![0x55u8; 30];
+            let frame = data_packet(&payload);
+            // Write a fragment, start a read, cancel it, then write the rest
+            // plus a second frame.
+            b.write_all(&frame[..5]).await.unwrap();
+            {
+                let mut fut = Box::pin(stream.read_packet());
+                let _ = poll_once(&mut fut);
+                drop(fut);
+            }
+            b.write_all(&frame[5..]).await.unwrap();
+            let packet = stream.read_packet().await.unwrap();
+            assert_eq!(packet.payload.as_ref(), payload.as_slice());
+        });
     }
 }

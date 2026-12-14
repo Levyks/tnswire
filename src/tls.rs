@@ -4,9 +4,9 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
+use futures_rustls::TlsAcceptor;
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio_rustls::TlsAcceptor;
 
 use crate::error::{Error, Result};
 
