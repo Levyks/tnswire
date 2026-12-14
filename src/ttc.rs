@@ -156,9 +156,6 @@ fn unimplemented_detail(code: u8) -> &'static str {
 pub fn reject_unsupported_sql(sql: &str) -> Option<(u32, &'static str)> {
     let up = sql.to_ascii_uppercase();
     let compact: String = up.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.contains("SYS_REFCURSOR") || compact.contains("REF CURSOR") {
-        return Some((3001, "SYS_REFCURSOR is not implemented"));
-    }
     if compact.contains("PIPELINED") {
         return Some((3001, "pipelined functions are not implemented"));
     }
@@ -217,9 +214,13 @@ mod tests {
 
     #[test]
     fn reject_refcursor_sql() {
+        // SYS_REFCURSOR is no longer wire-rejected: the anonymous-block
+        // `OPEN <rc> FOR SELECT` idiom is implemented end-to-end (P7), and
+        // shapes the engine cannot execute fail honestly backend-side rather
+        // than behind a text sniff here.
         assert!(
             reject_unsupported_sql("CREATE PROCEDURE p (c OUT SYS_REFCURSOR) AS BEGIN NULL; END;")
-                .is_some()
+                .is_none()
         );
         // Packages are a backend concern now — the wire layer does not reject them.
         assert!(reject_unsupported_sql("CREATE PACKAGE emp_pkg AS END;").is_none());

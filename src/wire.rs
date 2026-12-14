@@ -3197,6 +3197,115 @@ pub fn build_fetch_response_jdbc(
     buf.freeze()
 }
 
+/// One prepared OUT-bind value for [`build_plsql_response`]. Cursor outputs
+/// already carry the server-allocated cursor id — registration in the session
+/// cursor table happens alongside, in the server loop.
+pub enum PlsqlOutWire<'a> {
+    /// Scalar OUT value, Oracle-encoded bytes (`None` = NULL).
+    Scalar(&'a Option<Vec<u8>>),
+    /// SYS_REFCURSOR output: column describe plus the allocated cursor id.
+    Cursor {
+        columns: &'a [ColumnMeta],
+        cursor_id: u16,
+    },
+}
+
+/// Execute response for a PL/SQL anonymous block with OUT binds.
+///
+/// Byte layout reverse-engineered from a live Oracle 23.4 capture of ojdbc8
+/// 21.1.0.0 executing a `DatabaseMetaData.getColumns` block (and cross-checked
+/// against python-oracledb thin, which produces the identical frame shape):
+///
+/// - IO_VECTOR (`0x0b`): flag `0x05`, num-requests = bind count, num-iters = 0,
+///   num-iters-this-time = 1, then one direction byte per bind slot
+///   (`0x20` input / `0x10` output).
+/// - ROW_DATA (`0x07`): one value per OUT bind in slot order. A scalar is the
+///   usual bytes-with-length plus a trailing sb4 actual-length (0). A refcursor
+///   is `[u8 0x4c — a fixed length byte both drivers skip]` + the full
+///   describe-info of the cursor columns (same layout as a query describe) +
+///   `ub2` cursor id, then the trailing sb4.
+/// - Return-parameters (`0x08`) block, end-of-call, end-of-response.
+///
+/// Verified capture facts: io-vector flag `0x05` and the `0x4c` length byte are
+/// constant across the ojdbc and python-oracledb captures; the cursor id in the
+/// out value is what the client's subsequent no-SQL `0x5e` re-execute names.
+pub fn build_plsql_response(
+    bind_count: usize,
+    outputs: &[(usize, PlsqlOutWire<'_>)],
+    newer_describe_framing: bool,
+    req_seq: u8,
+) -> Bytes {
+    const TNS_MSG_TYPE_IO_VECTOR: u8 = 0x0b;
+    const TNS_MSG_TYPE_ROW_DATA: u8 = 0x07;
+    const TNS_BIND_DIR_INPUT: u8 = 0x20;
+    const TNS_BIND_DIR_OUTPUT: u8 = 0x10;
+
+    let mut buf = WriteBuffer::new();
+    buf.write_u16_be(0x2000); // data flags: END_OF_RESPONSE on this packet
+
+    // --- IO vector ---
+    buf.write_u8(TNS_MSG_TYPE_IO_VECTOR);
+    buf.write_u8(0x05); // flag — constant in both live captures
+    buf.write_ub2(bind_count as u16); // num requests
+    buf.write_ub4(0); // num iters (num_binds = iters*256 + requests)
+    buf.write_ub4(1); // num iters this time — 1 in the live captures
+    buf.write_ub2(0); // uac buffer length
+    buf.write_ub2(0); // fast-fetch bit vector bytes
+    buf.write_ub2(0); // rowid bytes
+    for slot in 0..bind_count {
+        buf.write_u8(if outputs.iter().any(|(s, _)| *s == slot) {
+            TNS_BIND_DIR_OUTPUT
+        } else {
+            TNS_BIND_DIR_INPUT
+        });
+    }
+
+    // --- Row data: one value per OUT bind, in slot order ---
+    buf.write_u8(TNS_MSG_TYPE_ROW_DATA);
+    for (_, value) in outputs {
+        match value {
+            PlsqlOutWire::Scalar(encoded) => {
+                buf.write_bytes_with_length(encoded.as_deref());
+                buf.write_ub4(0); // trailing sb4 actual length (0 = fine)
+            }
+            PlsqlOutWire::Cursor { columns, cursor_id } => {
+                buf.write_u8(0x4c); // fixed length byte — both captures, skipped by clients
+                let _ = newer_describe_framing;
+                write_refcursor_describe(&mut buf, columns);
+                buf.write_ub2(*cursor_id);
+                buf.write_ub4(0); // trailing sb4 actual length
+            }
+        }
+    }
+
+    // --- Return parameters ---
+    // ojdbc's `readRPA` indexes the al8o4l array unconditionally ([0]/[1] =
+    // out-SCN halves, [2] = cursor id) — a zero-length array is an immediate
+    // ArrayIndexOutOfBounds inside the driver. Real Oracle sends six entries;
+    // three zeroed entries carry the same meaning for a block with no SCN and
+    // no statement cursor of its own. The TTC>=4 trailer is the DCN
+    // table-name bytes length, read unconditionally — zero skips it.
+    buf.write_u8(TTC_MSG_PARAMETER);
+    buf.write_ub2(3); // al8o4l count — ojdbc reads [0..2] unconditionally
+    buf.write_ub4(0); // [0] out-SCN low bits
+    buf.write_ub4(0); // [1] out-SCN high bits
+    buf.write_ub4(0); // [2] cursor id of the block statement itself
+    buf.write_ub2(0); // al8txl bytes
+    buf.write_ub2(0); // key/value pair count
+    if newer_describe_framing {
+        buf.write_ub4(0); // TTC>=4: DCN registration bytes length
+    }
+
+    // --- End of call + end of response ---
+    if newer_describe_framing {
+        write_end_of_call_jdbc(&mut buf, 0, None, 0, false, req_seq, 0, 0);
+    } else {
+        write_end_of_call_ext(&mut buf, 0, None, 0, false, true, 0);
+        buf.write_u8(TTC_MSG_END_OF_RESPONSE);
+    }
+    buf.freeze()
+}
+
 /// oracle-rs derives "more rows" from `row_count > 0` on the end-of-call
 /// message; keep it non-zero only while the cursor is still open.
 fn row_count_field(has_more: bool) -> u64 {
@@ -3801,6 +3910,58 @@ fn write_describe_jdbc_ex(buf: &mut WriteBuffer, columns: &[ColumnMeta], compact
         buf.write_ub4(0); // flags
     }
     // tail (not from a ref cursor), TTC version 12
+    write_dalc(buf, &[]); // trailing DALC
+    buf.write_ub4(0); // (TTC>=3)
+    buf.write_ub4(0);
+    buf.write_ub4(0); // (TTC>=4)
+    buf.write_ub4(0);
+    write_dalc(buf, &[]); // (TTC>=5) query compile key
+}
+
+/// Describe-info as embedded in a SYS_REFCURSOR out-bind value. This is NOT
+/// the jdbc query-describe prologue: the live Oracle 23.4 capture (ojdbc8
+/// getColumns) shows `[u8 0][ub4 column-count][u8 skip]` — one fewer leading
+/// zero byte than `write_describe_jdbc_ex` emits for a top-level query
+/// describe. The per-column metadata and tail are shared.
+fn write_refcursor_describe(buf: &mut WriteBuffer, columns: &[ColumnMeta]) {
+    buf.write_u8(0); // leading zero byte (max-row-size / ignore-count position)
+    buf.write_ub4(columns.len() as u32); // column count
+    if !columns.is_empty() {
+        buf.write_u8(0); // skip byte
+    }
+    write_describe_columns_jdbc(buf, columns);
+    write_describe_tail(buf);
+}
+
+/// The per-column metadata loop shared by the jdbc query describe and the
+/// refcursor out-value describe (byte-identical in the live captures).
+fn write_describe_columns_jdbc(buf: &mut WriteBuffer, columns: &[ColumnMeta]) {
+    for col in columns {
+        buf.write_u8(col.oracle_type); // datatype
+        buf.write_u8(col.flags); // flags
+        buf.write_u8(col.precision as u8); // precision
+        buf.write_sb1(col.scale); // scale (compact sb1 — ORA-17401 otherwise)
+        buf.write_ub4(col.max_size.max(col.buffer_size)); // max length (sb4)
+        buf.write_ub4(0); // max array length (sb4)
+        buf.write_ub8(0); // extra flags (sb8)
+        write_dalc(buf, &[]); // type OID
+        buf.write_ub2(1); // descriptor version
+        buf.write_ub2(col.charset_id); // charset id
+        buf.write_u8(col.charset_form); // charset form
+        buf.write_ub4(col.max_size); // max length in chars
+        buf.write_ub4(0); // collation id
+        buf.write_u8(if col.nullable { 1 } else { 0 }); // nullable
+        buf.write_u8(col.name.len().min(255) as u8); // column-name length
+        write_dalc(buf, col.name.as_bytes()); // column name
+        write_dalc(buf, col.schema.as_deref().unwrap_or("").as_bytes()); // schema name
+        write_dalc(buf, col.type_name.as_deref().unwrap_or("").as_bytes()); // type name
+        buf.write_ub2(col.position); // key position
+        buf.write_ub4(0); // flags
+    }
+}
+
+/// The shared describe trailer.
+fn write_describe_tail(buf: &mut WriteBuffer) {
     write_dalc(buf, &[]); // trailing DALC
     buf.write_ub4(0); // (TTC>=3)
     buf.write_ub4(0);

@@ -353,6 +353,10 @@ impl Drop for CloseEmitter<'_> {
 struct CursorEntry {
     cursor: BufferedCursor,
     statement_seq: u64,
+    /// A SYS_REFCURSOR produced as a PL/SQL OUT bind: it has no SQL, so a
+    /// no-SQL `0x5E` naming its id is the driver's refcursor *fetch* —
+    /// serve rows from the live cursor instead of resolving a statement.
+    refcursor: bool,
 }
 
 /// The TNS/TTI wire server. Accepts Oracle client connections, runs the TNS
@@ -1461,6 +1465,87 @@ async fn handle_connection(
                     && matches!(func_code, 0x5E | 0x4E | 0x04)
                     && wire::execute_commit_requested(&payload, func_code, oci_dialect);
                 if msg_type == 0x03 && matches!(func_code, 0x5E | 0x4E | 0x04) {
+                    // A no-SQL `0x5E` whose cursor id names a live SYS_REFCURSOR
+                    // out-bind cursor is the driver's refcursor fetch (observed
+                    // from both ojdbc thin and python-oracledb against real
+                    // Oracle): pull the next batch from that cursor and answer
+                    // with row-header + rows, exactly like a fetch continuation.
+                    if func_code == 0x5E && wire::execute_frame_has_no_sql(&payload) {
+                        let refetch = wire::parse_execute_cursor_id(&payload)
+                            .filter(|id| cursors.get(id).is_some_and(|e| e.refcursor));
+                        if let Some(refetch_id) = refetch {
+                            let batch = wire::reexecute_prefetch(&payload)
+                                .map(|p| (p as usize).clamp(1, 50_000))
+                                .unwrap_or(100);
+                            let entry = cursors.get_mut(&refetch_id).expect("checked above");
+                            let fetch_statement = entry.statement_seq;
+                            let cur = &mut entry.cursor;
+                            match race_break(
+                                &mut tns,
+                                session.as_ref(),
+                                &hooks,
+                                cur.pull_capped(batch, config.max_pending_output_bytes),
+                            )
+                            .await?
+                            {
+                                Ok(rows) => {
+                                    let more = !cur.is_exhausted();
+                                    hooks
+                                        .current_statement
+                                        .store(fetch_statement, Ordering::Relaxed);
+                                    let response = if oci_dialect {
+                                        wire::build_fetch_response_oci(
+                                            cur.columns(),
+                                            &rows,
+                                            batch as u32,
+                                            refetch_id,
+                                            more,
+                                            rows.len() as u64,
+                                        )
+                                    } else if newer_describe_framing {
+                                        wire::build_fetch_response_jdbc(
+                                            &rows, refetch_id, more, req_seq,
+                                        )
+                                    } else {
+                                        wire::build_fetch_response(
+                                            &rows,
+                                            refetch_id,
+                                            more,
+                                            response_completion,
+                                        )
+                                    };
+                                    tns.write_packet(PacketType::Data, &response).await?;
+                                    hooks.emit(crate::events::ServerEvent::Fetch {
+                                        connection_id: session_id,
+                                        statement_id: fetch_statement,
+                                        rows: rows.len(),
+                                    });
+                                    if !more && let Some(mut done) = cursors.remove(&refetch_id) {
+                                        done.cursor.finish().await;
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Some(mut done) = cursors.remove(&refetch_id) {
+                                        done.cursor.finish().await;
+                                    }
+                                    let (code, message, error_pos) = oracle_error_for_pos(&e);
+                                    write_error_response(
+                                        &mut tns,
+                                        &hooks,
+                                        oci_dialect,
+                                        response_completion,
+                                        newer_describe_framing,
+                                        code,
+                                        &message,
+                                        error_pos,
+                                        req_seq,
+                                    )
+                                    .await?;
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     // Execute, or re-execute of the statement already prepared on
                     // the cursor (`REEXECUTE` / `REEXECUTE_AND_FETCH` carry new
                     // bind values but no SQL and no describe).
@@ -1784,7 +1869,7 @@ async fn handle_connection(
                                 rows_affected: Some(*affected),
                             });
                         }
-                        Ok(crate::contract::Reply::Rows(_)) => {
+                        Ok(crate::contract::Reply::Rows(_) | crate::contract::Reply::Plsql { .. }) => {
                             hooks.emit(crate::events::ServerEvent::Execute {
                                 connection_id: session_id,
                                 statement_id: statement_seq,
@@ -1915,6 +2000,7 @@ async fn handle_connection(
                                             CursorEntry {
                                                 cursor: cur,
                                                 statement_seq,
+                                                refcursor: false,
                                             },
                                         );
                                     } else {
@@ -1965,6 +2051,105 @@ async fn handle_connection(
                                 build_dml_response(rows_affected)
                             };
                             tns.write_packet(PacketType::Data, &resp).await?;
+                        }
+                        Ok(crate::contract::Reply::Plsql { bind_count, outputs }) => {
+                            // PL/SQL anonymous block with OUT binds. Scalar
+                            // values are already Oracle-encoded; cursor outputs
+                            // are registered as live server cursors here — the
+                            // response embeds their ids, and the driver's
+                            // no-SQL re-execute fetches rows from them.
+                            if oci_dialect {
+                                write_error_response(
+                                    &mut tns,
+                                    &hooks,
+                                    oci_dialect,
+                                    response_completion,
+                                    newer_describe_framing,
+                                    3001,
+                                    "PL/SQL OUT binds are not supported for this driver",
+                                    0,
+                                    req_seq,
+                                )
+                                .await?;
+                                continue;
+                            }
+                            // Consume the outputs into owned storage first so
+                            // the encode step can borrow it freely.
+                            let mut scalars: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
+                            let mut cursor_outputs: Vec<(
+                                usize,
+                                u16,
+                                Vec<crate::backend::ColumnMeta>,
+                                Box<dyn crate::backend::OracleCursor>,
+                            )> = Vec::new();
+                            let mut overflow = false;
+                            for (slot, value) in outputs {
+                                match value {
+                                    crate::contract::PlsqlOutValue::Scalar(encoded) => {
+                                        scalars.push((slot, encoded));
+                                    }
+                                    crate::contract::PlsqlOutValue::Cursor(cur) => {
+                                        if cursors.len() + cursor_outputs.len()
+                                            >= config.max_cursors_per_session
+                                        {
+                                            overflow = true;
+                                            break;
+                                        }
+                                        let id = oci_next_cursor_id;
+                                        oci_next_cursor_id =
+                                            oci_next_cursor_id.wrapping_add(1).max(3);
+                                        cursor_outputs.push((slot, id, cur.columns().to_vec(), cur));
+                                    }
+                                }
+                            }
+                            if overflow {
+                                for (_, _, _, mut cur) in cursor_outputs {
+                                    cur.finish().await;
+                                }
+                                write_error_response(
+                                    &mut tns,
+                                    &hooks,
+                                    oci_dialect,
+                                    response_completion,
+                                    newer_describe_framing,
+                                    1000,
+                                    "ORA-01000: maximum open cursors exceeded",
+                                    0,
+                                    req_seq,
+                                )
+                                .await?;
+                                continue;
+                            }
+                            let mut wire_outputs: Vec<(usize, wire::PlsqlOutWire<'_>)> =
+                                Vec::with_capacity(scalars.len() + cursor_outputs.len());
+                            for (slot, encoded) in &scalars {
+                                wire_outputs.push((*slot, wire::PlsqlOutWire::Scalar(encoded)));
+                            }
+                            for (slot, id, columns, _) in &cursor_outputs {
+                                wire_outputs.push((*slot, wire::PlsqlOutWire::Cursor {
+                                    columns,
+                                    cursor_id: *id,
+                                }));
+                            }
+                            wire_outputs.sort_by_key(|(slot, _)| *slot);
+                            let response = wire::build_plsql_response(
+                                bind_count,
+                                &wire_outputs,
+                                newer_describe_framing,
+                                req_seq,
+                            );
+                            tns.write_packet(PacketType::Data, &response).await?;
+                            drop(wire_outputs);
+                            for (_, id, _, cur) in cursor_outputs {
+                                cursors.insert(
+                                    id,
+                                    CursorEntry {
+                                        cursor: BufferedCursor::new(cur),
+                                        statement_seq,
+                                        refcursor: true,
+                                    },
+                                );
+                            }
                         }
                         Ok(crate::contract::Reply::Returning { affected, by_row }) => {
                             let input_bind_count =

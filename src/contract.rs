@@ -133,6 +133,27 @@ pub enum Reply {
         affected: u64,
         by_row: Vec<Vec<OutValue>>,
     },
+    /// A PL/SQL anonymous block with OUT binds. The wire encodes an
+    /// io-vector + row-data response; cursor outputs are registered as
+    /// live server cursors whose ids the client re-executes to fetch.
+    Plsql {
+        /// Total bind slots in client bind order — the io-vector directions
+        /// array has exactly this many entries.
+        bind_count: usize,
+        /// (slot index, value) for each OUT bind, in slot order.
+        outputs: Vec<(usize, PlsqlOutValue)>,
+    },
+}
+
+/// One OUT-bind value produced by a PL/SQL execution.
+pub enum PlsqlOutValue {
+    /// A scalar value, already Oracle wire-encoded (`None` = NULL).
+    Scalar(OutValue),
+    /// A SYS_REFCURSOR opened by the block. The wire owns registration:
+    /// it allocates the cursor id, embeds the id plus the cursor's column
+    /// describe in the out-bind value, and serves the client's re-execute
+    /// fetches from this cursor.
+    Cursor(Box<dyn OracleCursor>),
 }
 
 impl std::fmt::Debug for Reply {
@@ -144,6 +165,11 @@ impl std::fmt::Debug for Reply {
                 .debug_struct("Returning")
                 .field("affected", affected)
                 .field("rows", &by_row.len())
+                .finish(),
+            Reply::Plsql { bind_count, outputs } => f
+                .debug_struct("Plsql")
+                .field("bind_count", bind_count)
+                .field("outputs", &outputs.len())
                 .finish(),
         }
     }
