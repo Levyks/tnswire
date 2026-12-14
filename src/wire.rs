@@ -27,7 +27,16 @@ const SERVER_COMPILE_CAPS: [u8; 53] = [
     // `write_end_of_call*` / `write_ttc_status`; setting the bit makes ODP.NET
     // managed read it too, so a single end-of-call writer serves every client.
     0x39, 0x90, 0x03, 0x07, 0x03, 0x00, 0x01, 0x00, 0xcf, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00,
-    0x10, 0x00, 0x00, 0x0c, 0x20, 0x00, 0xb8, 0x00, 0x08, 0x44, 0x00, 0x05, 0x00, 0x3e, 0x00, 0x00,
+    // Index 37 bit `0x20` (`TNS_CCAP_TTC3` / `TNS_CCAP_BIG_CHUNK_CLR`):
+    // advertises the big-chunk CLR framing — length-prefixed long strings are
+    // chunked as `[0xFE][ub4 len][bytes]…[ub4 0]`. `write_bytes_with_length`
+    // always emits that form, and python-oracledb thin reads it unconditionally.
+    // Without the bit ojdbc thin decodes chunks as raw single-byte lengths
+    // (`unmarshalCLR`'s small-chunk path), misreads the first compact length
+    // byte as a tiny chunk, desynchronizes the stream and hangs the client
+    // waiting for bytes that never come — the original application-hang class,
+    // reproduced end-to-end with error messages over 252 bytes.
+    0x10, 0x00, 0x00, 0x0c, 0x20, 0x20, 0xb8, 0x00, 0x08, 0x44, 0x00, 0x05, 0x00, 0x3e, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
