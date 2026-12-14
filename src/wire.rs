@@ -176,8 +176,9 @@ pub fn strip_piggyback(payload: &[u8]) -> Option<&[u8]> {
     // Includes the no-op housekeeping calls (SET_END_TO_END 0x87, PING 0x93,
     // SET_SCHEMA 0x98): ojdbc defers a cursor close onto whichever call comes
     // next, and Connection.isValid() sends nothing but a PING.
-    const KNOWN_FUNCS: [u8; 15] = [
-        0x04, 0x05, 0x09, 0x0e, 0x0f, 0x2f, 0x3b, 0x47, 0x4e, 0x5e, 0x67, 0x69, 0x87, 0x93, 0x98,
+    const KNOWN_FUNCS: [u8; 16] = [
+        0x04, 0x05, 0x09, 0x0e, 0x0f, 0x2f, 0x3b, 0x47, 0x4e, 0x5e, 0x60, 0x67, 0x69, 0x87, 0x93,
+        0x98,
     ];
     let mut i = 2;
     // Structural walk first. Every piggyback the thin drivers send (cursor
@@ -3240,7 +3241,13 @@ pub fn build_plsql_response(
     }
 
     // --- Row data: one value per OUT bind, in slot order ---
-    buf.write_u8(TNS_MSG_TYPE_ROW_DATA);
+    // With zero OUT binds there is no row data at all — writing the empty
+    // message would leave a stray 0x07 in the stream that the client's next
+    // read (expecting return parameters) picks up and tries to unmarshal as
+    // a row descriptor (ojdbc11: NPE inside T4CTTIrxd.unmarshal).
+    if !outputs.is_empty() {
+        buf.write_u8(TNS_MSG_TYPE_ROW_DATA);
+    }
     for (_, value) in outputs {
         match value {
             PlsqlOutWire::Scalar(encoded) => {

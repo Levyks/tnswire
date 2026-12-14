@@ -50,3 +50,47 @@ fn plsql_refcursor_frame_parses_with_sql_and_binds() {
     assert_eq!(request.bind_types.len(), 4);
     assert_eq!(request.bind_types[3], 102);
 }
+
+/// ojdbc11 23.x close sequence regression: the driver defers cursor closes
+/// into a piggyback in front of its session-state call (function `0x60`,
+/// the opaque-token continuity handshake the 23.x thin driver performs
+/// mid-conversation and at close). Before `0x60` joined the known-function
+/// set the strip fell back to treating the whole packet as opaque, the
+/// dispatch never recognized a message it owned and the connection hung —
+/// the driver waits for a response forever. Captured bytes from the live
+/// ojdbc11 23.5 hang (tnsdump proxy, loopback).
+#[test]
+fn ojdbc11_close_frame_strips_to_inner_function() {
+    let hexdata = include_str!("ojdbc11_close_frame.hex").trim().to_string();
+    let full: Vec<u8> = (0..hexdata.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hexdata[i..i + 2], 16).unwrap())
+        .collect();
+    let payload = &full[8..];
+    assert_eq!(payload[2], 0x11, "capture carries a piggyback prefix");
+    let inner = wire::strip_piggyback(payload).expect("piggyback strip must find the inner message");
+    assert_eq!(inner[0], 0x03, "inner message is a FUNCTION message");
+    assert_eq!(inner[1], 0x60, "inner function is the ojdbc11 session-state call");
+}
+
+/// A PL/SQL block with no OUT binds must not emit the row-data message at
+/// all: the driver reads return parameters immediately after the io vector,
+/// and a stray 0x07 is picked up as a malformed row descriptor (ojdbc11:
+/// NPE inside T4CTTIrxd.unmarshal).
+#[test]
+fn plsql_response_without_outbinds_omits_row_data() {
+    let response = wire::build_plsql_response(2, &[], true, 0);
+    assert!(
+        !response.iter().any(|b| *b == 0x07),
+        "no row-data message type in an empty-outputs response"
+    );
+    // With an output present the row-data message must be there.
+    use tnswire::wire::PlsqlOutWire;
+    let scalar = Some(vec![0xc1u8, 0x02]);
+    let outputs = [(0usize, PlsqlOutWire::Scalar(&scalar))];
+    let with_out = wire::build_plsql_response(1, &outputs, true, 0);
+    assert!(
+        with_out.iter().any(|b| *b == 0x07),
+        "row-data message present when out binds exist"
+    );
+}
