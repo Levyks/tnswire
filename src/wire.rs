@@ -2880,38 +2880,8 @@ fn build_query_response_inner(
         buf.write_ub4(0); // max row size
         buf.write_ub4(columns.len() as u32); // number of columns
         buf.write_u8(0); // skip
-        for col in columns {
-            buf.write_u8(col.oracle_type);
-            buf.write_u8(col.flags);
-            buf.write_u8(col.precision as u8);
-            buf.write_u8(col.scale as u8);
-            buf.write_ub4(col.buffer_size);
-            buf.write_ub4(0); // max num array elements
-            buf.write_ub8(0); // cont flags
-            // OID: an empty `bytes-with-length` (0x00). Thin drivers read this
-            // field's length with `read_ub4`, which rejects the 0xFF NULL
-            // sentinel as a negative integer (DPY-5003).
-            buf.write_bytes_with_length(Some(&[]));
-            buf.write_ub2(1); // version
-            buf.write_ub2(col.charset_id);
-            buf.write_u8(col.charset_form);
-            buf.write_ub4(col.max_size);
-            buf.write_ub4(0); // oaccolid
-            buf.write_u8(if col.nullable { 1 } else { 0 });
-            buf.write_u8(0); // v7 name length
-            write_string_with_ub4_length(&mut buf, Some(&col.name));
-            write_string_with_ub4_length(&mut buf, col.schema.as_deref());
-            write_string_with_ub4_length(&mut buf, col.type_name.as_deref());
-            buf.write_ub2(col.position);
-            buf.write_ub4(0); // uds flags
-        }
-        // current_date indicator etc
-        buf.write_ub4(0);
-        buf.write_ub4(0);
-        buf.write_ub4(0);
-        buf.write_ub4(0);
-        buf.write_ub4(0);
-        buf.write_ub4(0);
+        write_describe_columns_thin(&mut buf, columns);
+        write_describe_tail_thin(&mut buf);
     }
 
     // ojdbc's execute+fetch response frames rows as a RowHeader (`0x06`)
@@ -3270,8 +3240,17 @@ pub fn build_plsql_response(
             }
             PlsqlOutWire::Cursor { columns, cursor_id } => {
                 buf.write_u8(0x4c); // fixed length byte — both captures, skipped by clients
-                let _ = newer_describe_framing;
-                write_refcursor_describe(&mut buf, columns);
+                // The describe format inside the refcursor value is the same
+                // one the client uses for query describes: jdbc layout for
+                // newer-framing clients (ojdbc/ODP.NET), compact-thin for
+                // python-oracledb/oracle-rs. Verified against both live
+                // captures — the formats diverge structurally, not just in
+                // field widths.
+                if newer_describe_framing {
+                    write_refcursor_describe(&mut buf, columns);
+                } else {
+                    write_refcursor_describe_thin(&mut buf, columns);
+                }
                 buf.write_ub2(*cursor_id);
                 buf.write_ub4(0); // trailing sb4 actual length
             }
@@ -3294,6 +3273,13 @@ pub fn build_plsql_response(
     buf.write_ub2(0); // key/value pair count
     if newer_describe_framing {
         buf.write_ub4(0); // TTC>=4: DCN registration bytes length
+    } else {
+        // python-oracledb thin reads a registration-info length ub2 here
+        // UNCONDITIONALLY (`_process_return_parameters`); without it the
+        // client consumes the following end-of-call message type as a length
+        // and desyncs (DPY-5002). Verified against the live Oracle capture —
+        // real Oracle writes the zero length exactly here.
+        buf.write_ub2(0); // registration info bytes length
     }
 
     // --- End of call + end of response ---
@@ -3916,6 +3902,67 @@ fn write_describe_jdbc_ex(buf: &mut WriteBuffer, columns: &[ColumnMeta], compact
     buf.write_ub4(0); // (TTC>=4)
     buf.write_ub4(0);
     write_dalc(buf, &[]); // (TTC>=5) query compile key
+}
+
+/// Per-column metadata in the compact-thin layout — python-oracledb thin's
+/// `_process_metadata` read order, shared verbatim by the query describe and
+/// the refcursor out-value describe so both stay consistent under the
+/// negotiated capability vector.
+fn write_describe_columns_thin(buf: &mut WriteBuffer, columns: &[ColumnMeta]) {
+    for col in columns {
+        buf.write_u8(col.oracle_type);
+        buf.write_u8(col.flags);
+        // Precision and scale are raw bytes in the thin layout, exactly as
+        // python-oracledb writes them in its own bind metadata (`write_uint8`
+        // both) — the compact-sb1 encoding is a jdbc-describe-only property.
+        buf.write_u8(col.precision as u8);
+        buf.write_u8(col.scale as u8);
+        buf.write_ub4(col.buffer_size);
+        buf.write_ub4(0); // max num array elements
+        buf.write_ub8(0); // cont flags
+        // OID: an empty `bytes-with-length` (0x00). Thin drivers read this
+        // field's length with `read_ub4`, which rejects the 0xFF NULL
+        // sentinel as a negative integer (DPY-5003).
+        buf.write_bytes_with_length(Some(&[]));
+        buf.write_ub2(1); // version
+        buf.write_ub2(col.charset_id);
+        buf.write_u8(col.charset_form);
+        buf.write_ub4(col.max_size);
+        buf.write_ub4(0); // oaccolid
+        buf.write_u8(if col.nullable { 1 } else { 0 });
+        buf.write_u8(0); // v7 name length
+        write_string_with_ub4_length(buf, Some(&col.name));
+        write_string_with_ub4_length(buf, col.schema.as_deref());
+        write_string_with_ub4_length(buf, col.type_name.as_deref());
+        buf.write_ub2(col.position);
+        buf.write_ub4(0); // uds flags
+    }
+}
+
+/// The compact-thin describe trailer: current-date indicator, the four
+/// skip_ub4 control fields and the compile-key slot, all empty.
+fn write_describe_tail_thin(buf: &mut WriteBuffer) {
+    buf.write_ub4(0);
+    buf.write_ub4(0);
+    buf.write_ub4(0);
+    buf.write_ub4(0);
+    buf.write_ub4(0);
+    buf.write_ub4(0);
+}
+
+/// Describe-info as embedded in a SYS_REFCURSOR out-bind value for
+/// compact-thin clients (python-oracledb thin, oracle-rs): identical shape to
+/// the query describe minus the leading chunk byte — the live Oracle 23.4
+/// python-oracledb capture shows `ub4 max-row-size` immediately after the
+/// `0x4c` length byte. Byte layout verified against that capture.
+fn write_refcursor_describe_thin(buf: &mut WriteBuffer, columns: &[ColumnMeta]) {
+    buf.write_ub4(0); // max row size (real Oracle sends actual bytes; skipped)
+    buf.write_ub4(columns.len() as u32); // number of columns
+    if !columns.is_empty() {
+        buf.write_u8(0); // skip byte
+    }
+    write_describe_columns_thin(buf, columns);
+    write_describe_tail_thin(buf);
 }
 
 /// Describe-info as embedded in a SYS_REFCURSOR out-bind value. This is NOT
