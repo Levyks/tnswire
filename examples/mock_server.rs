@@ -159,5 +159,6 @@ async fn main() -> Result<()> {
         ..Default::default()
     };
     eprintln!("mock Oracle server on 0.0.0.0:1521 — login scott/tiger");
+    let _ = tracing_subscriber::fmt::try_init();
     Server::new(config, Arc::new(MockFactory)).run().await
 }

@@ -787,20 +787,10 @@ fn write_auth_kv_vfr(buf: &mut WriteBuffer, value: &str, verifier_type: u32) {
 }
 
 pub fn parse_auth_phase_one_request(payload: &[u8]) -> Result<(String, AuthParameters)> {
-    parse_auth_request(payload, false)
+    parse_auth_request(payload)
 }
 
-/// `one_byte_chunks`: read long-form (`0xFE`) key/value CLRs with single-byte
-/// chunk prefixes instead of the `ub4` big-chunk form. ODP.NET managed needs
-/// this (see [`ReadBuffer::read_bytes_with_length_1b_chunks`]).
-fn parse_auth_request(payload: &[u8], one_byte_chunks: bool) -> Result<(String, AuthParameters)> {
-    let read_val = |buf: &mut ReadBuffer| {
-        if one_byte_chunks {
-            buf.read_bytes_with_length_1b_chunks()
-        } else {
-            buf.read_bytes_with_length()
-        }
-    };
+fn parse_auth_request(payload: &[u8]) -> Result<(String, AuthParameters)> {
     let mut buf = ReadBuffer::from_slice(payload);
     let _flags = buf.read_u16_be()?;
     let _msg_type = buf.read_u8()?;
@@ -846,7 +836,7 @@ fn parse_auth_request(payload: &[u8], one_byte_chunks: bool) -> Result<(String, 
         // `AUTH_PASSWORD` this way; consuming a length-prefixed value here would
         // eat the flags field and desync every following pair.
         let value = if val_len > 0 {
-            read_val(&mut buf)?.unwrap_or_default()
+            buf.read_bytes_with_length()?.unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -859,17 +849,20 @@ fn parse_auth_request(payload: &[u8], one_byte_chunks: bool) -> Result<(String, 
 
 pub fn parse_auth_phase_two_request(payload: &[u8]) -> Result<(String, AuthParameters)> {
     // Same structure as phase one but different function code and keys.
-    parse_auth_request(payload, false)
+    parse_auth_request(payload)
 }
 
-/// Phase-two auth request parser for a `na_without_version_list` client, which
-/// long-form-encodes `AUTH_*` values over 252 bytes (`AUTH_CONNECT_STRING`) with
-/// single-byte CLR chunk prefixes rather than the `ub4` big-chunk form the other
-/// thin drivers use. Reverse-engineered against ODP.NET managed.
+/// Phase-two auth request parser for a `na_without_version_list` client
+/// (ODP.NET managed). The key/value framing is the standard one — including
+/// the `[0xFE][ub4 len][bytes][ub4 0]` long form for values over 252 bytes
+/// (`AUTH_CONNECT_STRING`), verified byte-exact against ODP.NET managed
+/// 23.5.1 captures. An earlier revision assumed single-byte chunk prefixes
+/// here; that framing was never exercised in practice (short connect strings)
+/// and mis-parsed real long-form values into a desynchronized stream.
 pub fn parse_auth_phase_two_request_na_no_verlist(
     payload: &[u8],
 ) -> Result<(String, AuthParameters)> {
-    parse_auth_request(payload, true)
+    parse_auth_request(payload)
 }
 
 #[derive(Debug, Clone, PartialEq)]

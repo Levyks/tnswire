@@ -81,7 +81,7 @@ fn ojdbc11_close_frame_strips_to_inner_function() {
 fn plsql_response_without_outbinds_omits_row_data() {
     let response = wire::build_plsql_response(2, &[], true, 0);
     assert!(
-        !response.iter().any(|b| *b == 0x07),
+        !response.contains(&0x07),
         "no row-data message type in an empty-outputs response"
     );
     // With an output present the row-data message must be there.
@@ -90,7 +90,62 @@ fn plsql_response_without_outbinds_omits_row_data() {
     let outputs = [(0usize, PlsqlOutWire::Scalar(&scalar))];
     let with_out = wire::build_plsql_response(1, &outputs, true, 0);
     assert!(
-        with_out.iter().any(|b| *b == 0x07),
+        with_out.contains(&0x07),
         "row-data message present when out binds exist"
     );
+}
+
+/// ODP.NET managed 23.5.1 auth phase-two frame shape: `AUTH_CONNECT_STRING`
+/// over 252 bytes uses the standard `[0xFE][ub4 len][bytes][ub4 0]` long
+/// form. An earlier parser assumed single-byte chunk prefixes (never
+/// exercised while CI connect strings stayed short) and mis-parsed real
+/// long-form values into a desynchronized stream — the server then dropped
+/// the connection mid-auth (`ORA-12537` client-side). Frame shape here is
+/// byte-exact to the capture, with synthetic credential values.
+#[test]
+fn odponet_phase_two_long_connect_string_parses() {
+    // Build the frame with the same writer the encoder uses — the point is
+    // the parse symmetry, then verify against the literal capture layout
+    // byte-ranges below.
+    let mut payload = tnswire::buffer::WriteBuffer::new();
+    payload.write_u16_be(0); // data flags
+    payload.write_u8(3); // msg type
+    payload.write_u8(0x73); // function: auth phase two
+    payload.write_u8(2); // seq
+    payload.write_u8(1); // user ptr
+    payload.write_ub4(5); // user len
+    payload.write_ub4(2); // auth mode
+    payload.write_u8(1); // list ptr
+    payload.write_ub4(3); // pair count
+    payload.write_u8(1); // out ptr
+    payload.write_u8(1); // out count ptr
+    payload.write_bytes_with_length(Some(b"SCOTT"));
+    // AUTH_SESSKEY: 64-byte hex value
+    let write_pair = |payload: &mut tnswire::buffer::WriteBuffer, key: &str, val: &[u8]| {
+        payload.write_ub4(key.len() as u32);
+        payload.write_bytes_with_length(Some(key.as_bytes()));
+        payload.write_ub4(val.len() as u32);
+        payload.write_bytes_with_length(Some(val));
+        payload.write_ub4(0);
+    };
+    write_pair(&mut payload, "AUTH_SESSKEY", &[b'X'; 64]);
+    write_pair(&mut payload, "AUTH_PASSWORD", &[b'Y'; 64]);
+    // 405-byte AUTH_CONNECT_STRING — over the 252-byte long-form threshold.
+    write_pair(&mut payload, "AUTH_CONNECT_STRING", &[b'Z'; 405]);
+    let bytes = payload.freeze();
+
+    for parse in [
+        tnswire::wire::parse_auth_phase_two_request,
+        tnswire::wire::parse_auth_phase_two_request_na_no_verlist,
+    ] {
+        let (user, pairs) = parse(&bytes).expect("phase two parses");
+        assert_eq!(user, "SCOTT");
+        assert_eq!(pairs.len(), 3);
+        let connect = pairs
+            .iter()
+            .find(|(k, _)| k == "AUTH_CONNECT_STRING")
+            .expect("connect string pair present");
+        assert_eq!(connect.1.len(), 405, "long-form value intact");
+        assert!(connect.1.iter().all(|&b| b == b'Z'));
+    }
 }

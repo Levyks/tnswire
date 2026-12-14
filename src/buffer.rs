@@ -204,39 +204,6 @@ impl ReadBuffer {
         self.read_bytes_vec(actual_len).map(Some)
     }
 
-    /// Read a CLR value where a `0xFE` long-form uses **single-byte** chunk
-    /// length prefixes (`[len:u8][bytes]…[0x00]`), the framing Oracle uses when
-    /// the "big CLR chunks" capability is *not* negotiated.
-    /// ODP.NET managed emits this for `AUTH_*` values longer than 252 bytes
-    /// (e.g. `AUTH_CONNECT_STRING`); [`read_bytes_with_length`] assumes the
-    /// `ub4`-prefixed big-chunk form and would misread it.
-    pub fn read_bytes_with_length_1b_chunks(&mut self) -> Result<Option<Vec<u8>>> {
-        let len = self.read_u8()?;
-        if len == NULL_INDICATOR {
-            return Ok(None);
-        }
-        if len == LONG_INDICATOR {
-            let mut result = Vec::new();
-            loop {
-                let chunk_len = self.read_u8()? as usize;
-                if chunk_len == 0 {
-                    break;
-                }
-                result.extend(self.read_bytes_vec(chunk_len)?);
-            }
-            return Ok(Some(result));
-        }
-        let actual_len = if len == ESCAPE_CHAR {
-            self.read_u8()? as usize
-        } else {
-            len as usize
-        };
-        if actual_len == 0 {
-            return Ok(Some(Vec::new()));
-        }
-        self.read_bytes_vec(actual_len).map(Some)
-    }
-
     pub fn read_string_with_length(&mut self) -> Result<Option<String>> {
         match self.read_bytes_with_length()? {
             None => Ok(None),
