@@ -868,6 +868,11 @@ pub enum BindValue {
     String(String),
     Number(String),
     Bytes(Vec<u8>),
+    /// A SYS_REFCURSOR (type 102) bind. REFCURSOR binds are output channels:
+    /// the bytes a client writes for them at execute time carry no input
+    /// meaning, so the raw payload is discarded but the type identity is
+    /// preserved for substitution and describe decisions.
+    RefCursor,
     /// A temporal literal (`TIMESTAMP '…'` / `TIMESTAMPTZ '…'` text)
     /// constructed from Oracle DATE/TIMESTAMP wire bytes, never from
     /// untrusted SQL text.
@@ -1010,14 +1015,19 @@ pub fn parse_execute_request(payload: &[u8]) -> Result<ExecuteRequest> {
     // without counting the variant preamble fields.
     match parse_execute_strict(payload) {
         Ok(request) => Ok(request),
-        Err(strict_err) => match parse_execute_scan(payload) {
+        Err(_) => match parse_execute_scan(payload) {
             Ok(request) => Ok(request),
             // A fragmented Execute commonly arrives one TNS DATA packet
             // short. Preserve that underflow (rather than the strict parser's
             // incidental SQL-length mismatch) so the session loop can pull the
             // continuation packet and parse again.
             Err(scan_err @ Error::BufferUnderflow { .. }) => Err(scan_err),
-            Err(_) => Err(strict_err),
+            // The strict layout only matches oracle-rs/python-oracledb exactly;
+            // on ojdbc variant frames it desyncs incidentally (misleading
+            // "SQL length does not match header"), while the scan parses the
+            // content and fails only for the real reason. Never mask the
+            // accurate scan error behind the strict desync artifact.
+            Err(scan_err) => Err(scan_err),
         },
     }
 }
@@ -2150,6 +2160,10 @@ fn decode_bind_value(oracle_type: u8, raw: Option<Vec<u8>>) -> Result<BindValue>
             Ok(BindValue::BinaryDouble(f32::from_be_bytes(bytes) as f64))
         }
         252 => Ok(BindValue::Boolean(raw.last().copied().unwrap_or(0) != 0)),
+        // REFCURSOR: the value bytes are a placeholder for an output channel,
+        // never input data. Real cursor results are produced by executing the
+        // statement's OPEN ... FOR, not by decoding anything here.
+        102 => Ok(BindValue::RefCursor),
         other => Err(Error::DataConversionError(format!(
             "unsupported Oracle bind type {other}"
         ))),
@@ -2375,6 +2389,14 @@ fn bind_sql_literal(value: &BindValue) -> Result<String> {
         BindValue::BinaryDouble(_) => {
             return Err(Error::DataConversionError(
                 "non-finite floating bind is unsupported".into(),
+            ));
+        }
+        // An output channel, never an input value: substituting it into SQL
+        // text would fabricate a literal with no meaning. Reached only when a
+        // client misuses a REFCURSOR bind as an input placeholder.
+        BindValue::RefCursor => {
+            return Err(Error::DataConversionError(
+                "REFCURSOR bind cannot be substituted as an input value".into(),
             ));
         }
     })
