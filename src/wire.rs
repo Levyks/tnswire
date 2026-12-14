@@ -2213,7 +2213,17 @@ fn decode_oracle_temporal(raw: &[u8], oracle_type: u8) -> Result<BindValue> {
     if matches!(oracle_type, 181 | 231) && raw.len() >= 13 {
         let tz_hour = i16::from(raw[11] & 0x3f) - 20;
         let tz_minute = i16::from(raw[12]) - 60;
-        literal.push_str(&format!(" {tz_hour:+03}:{:02}", tz_minute.unsigned_abs()));
+        // Both bytes are signed; a zero hour must not drop a negative minute.
+        let sign = if tz_hour < 0 || tz_minute < 0 {
+            '-'
+        } else {
+            '+'
+        };
+        literal.push_str(&format!(
+            " {sign}{:02}:{:02}",
+            tz_hour.unsigned_abs(),
+            tz_minute.unsigned_abs()
+        ));
         return Ok(BindValue::Temporal(format!("TIMESTAMPTZ '{literal}'")));
     }
     Ok(BindValue::Temporal(format!("TIMESTAMP '{literal}'")))
@@ -4560,6 +4570,22 @@ mod tests {
         assert_eq!(
             value,
             BindValue::Temporal("TIMESTAMPTZ '2024-01-02 03:04:05.006000 -05:30'".into())
+        );
+    }
+
+    #[test]
+    fn timestamp_tz_bind_keeps_the_sign_of_a_sub_hour_offset() {
+        let raw = crate::encode::encode_oracle_timestamp_tz(
+            chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
+                .unwrap()
+                .and_hms_opt(3, 4, 5)
+                .unwrap(),
+            (0, -30),
+            false,
+        );
+        assert_eq!(
+            decode_oracle_temporal(&raw, 181).unwrap(),
+            BindValue::Temporal("TIMESTAMPTZ '2024-01-02 03:04:05 -00:30'".into())
         );
     }
 
