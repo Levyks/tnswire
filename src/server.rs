@@ -2331,6 +2331,8 @@ async fn backend_connect_error(
             code,
             &message,
             error_pos,
+            // Connect-phase error: no statement request sequence exists yet.
+            0,
         ),
     )
     .await?;
@@ -2464,6 +2466,7 @@ async fn write_error_response(
                 code,
                 message,
                 error_pos,
+                req_seq,
             ),
         )
         .await

@@ -3503,6 +3503,7 @@ pub fn build_error_response(
         error_code,
         message,
         0,
+        0,
     )
 }
 
@@ -3605,22 +3606,25 @@ pub fn build_error_response_at(
     error_code: u32,
     message: &str,
     error_pos: u16,
+    req_seq: u8,
 ) -> Bytes {
     if oci {
-        // `req_seq` is only cosmetic in the error frame (an echoed call
-        // counter); callers that have it use `write_error_response` directly.
-        return build_error_response_oci(error_code, message, error_pos, 0);
+        return build_error_response_oci(error_code, message, error_pos, req_seq);
     }
     let mut buf = WriteBuffer::new();
     if newer_describe_framing {
         buf.write_u16_be(0);
+        // The call number echoes the request's TTC sequence byte: ojdbc thin
+        // matches end-of-call frames to their outstanding call and rejects a
+        // mismatched echo — a constant zero here is only correct while the
+        // request sequence happens to be zero.
         write_end_of_call_jdbc(
             &mut buf,
             error_code,
             Some(message),
             0,
             false,
-            0,
+            req_seq,
             0,
             error_pos,
         );
