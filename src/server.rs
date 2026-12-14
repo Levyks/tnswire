@@ -1448,33 +1448,10 @@ async fn handle_connection<R: AsyncRuntime>(
         return Err(Error::AuthenticationFailed(error));
     }
 
-    let svr_response = hex_upper(&auth_state.svr_response());
-    let sid = (session_id as u32).max(1);
-    let auth2_response = if oci_dialect {
-        wire::build_auth_phase_two_response_oci(&svr_response)
-    } else if na_without_version_list {
-        wire::build_auth_phase_two_response_na_no_verlist(
-            &svr_response,
-            sid,
-            config.oracle_version.version_no(),
-            config.oracle_version.release(),
-            &config.db_unique_name,
-            &config.service_name,
-        )
-    } else {
-        wire::build_auth_phase_two_response(
-            &svr_response,
-            sid,
-            config.oracle_version.version_no(),
-            config.oracle_version.release(),
-            &config.db_unique_name,
-            &config.service_name,
-        )
-    };
-    tns.write_packet(PacketType::Data, &auth2_response).await?;
-
     // 8. Authentication succeeded: hand the verified login to the backend
-    // factory, which opens whatever session backs this Oracle connection.
+    // factory before sending the phase-two ack so connect-phase backend
+    // rejections (such as ORA-01045 missing CREATE SESSION) surface as the
+    // phase-two response instead of arriving after client logon succeeds.
     let login_username = username.clone();
     let login = LoginContext {
         username,
@@ -1500,6 +1477,31 @@ async fn handle_connection<R: AsyncRuntime>(
                 .await;
             }
         };
+
+    let svr_response = hex_upper(&auth_state.svr_response());
+    let sid = (session_id as u32).max(1);
+    let auth2_response = if oci_dialect {
+        wire::build_auth_phase_two_response_oci(&svr_response)
+    } else if na_without_version_list {
+        wire::build_auth_phase_two_response_na_no_verlist(
+            &svr_response,
+            sid,
+            config.oracle_version.version_no(),
+            config.oracle_version.release(),
+            &config.db_unique_name,
+            &config.service_name,
+        )
+    } else {
+        wire::build_auth_phase_two_response(
+            &svr_response,
+            sid,
+            config.oracle_version.version_no(),
+            config.oracle_version.release(),
+            &config.db_unique_name,
+            &config.service_name,
+        )
+    };
+    tns.write_packet(PacketType::Data, &auth2_response).await?;
     // Login complete: the absolute pre-login budget no longer applies —
     // long-lived sessions are bounded by the idle timeout alone.
     tns.set_deadline(None);
