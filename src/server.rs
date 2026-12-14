@@ -14,6 +14,16 @@ use crate::error::{Error, Result};
 use crate::tns::{Packet, PacketType, SduMode, TnsStream, build_accept_response};
 use crate::wire::{self, build_dml_response, build_error_response, build_error_response_at};
 
+/// Owned storage for a PL/SQL refcursor output awaiting wire encoding: bind
+/// slot, assigned cursor id, column metadata and the cursor itself. Factored
+/// out of the encode path's tuple type (clippy::type_complexity).
+type PendingCursorOut = (
+    usize,
+    u16,
+    Vec<crate::backend::ColumnMeta>,
+    Box<dyn crate::backend::OracleCursor>,
+);
+
 /// Co-operative cancellation token handed to one wire session. Signalling
 /// it asks the session's async work to stop at the next yield point; the
 /// supervisor falls back to aborting the task after the shutdown grace
@@ -2076,12 +2086,7 @@ async fn handle_connection(
                             // Consume the outputs into owned storage first so
                             // the encode step can borrow it freely.
                             let mut scalars: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
-                            let mut cursor_outputs: Vec<(
-                                usize,
-                                u16,
-                                Vec<crate::backend::ColumnMeta>,
-                                Box<dyn crate::backend::OracleCursor>,
-                            )> = Vec::new();
+                            let mut cursor_outputs: Vec<PendingCursorOut> = Vec::new();
                             let mut overflow = false;
                             for (slot, value) in outputs {
                                 match value {
