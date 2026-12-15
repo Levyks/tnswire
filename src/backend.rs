@@ -41,6 +41,10 @@ pub struct LoginContext {
     /// `TIMESTAMP WITH TIME ZONE` values need `profile.oci_dialect()`; the
     /// describe-fidelity caps are already digested into [`DescribeCaps`].
     pub profile: WireProfile,
+    /// Evidence the credential source attached to the secret this login was
+    /// verified against (see [`crate::credentials::CredentialSource::resolve`]).
+    /// `None` when the source attached none.
+    pub proof: Option<crate::credentials::AuthProof>,
 }
 
 impl std::fmt::Debug for LoginContext {
@@ -52,6 +56,7 @@ impl std::fmt::Debug for LoginContext {
             .field("peer_addr", &self.peer_addr)
             .field("oracle_version", &self.oracle_version)
             .field("session_id", &self.session_id)
+            .field("proof", &self.proof)
             .finish_non_exhaustive()
     }
 }

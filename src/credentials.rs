@@ -62,6 +62,41 @@ impl std::fmt::Debug for AuthSecret {
     }
 }
 
+/// Opaque evidence a [`CredentialSource`] attaches to the secret it resolved.
+///
+/// The server never looks inside it. It travels unchanged from the credential
+/// lookup, through the challenge/response, to [`crate::LoginContext::proof`],
+/// so the backend factory opens the session for exactly the identity whose
+/// secret was verified instead of looking the user name up a second time.
+#[derive(Clone)]
+pub struct AuthProof(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl AuthProof {
+    /// Wrap `evidence`.
+    pub fn new<T: std::any::Any + Send + Sync>(evidence: T) -> Self {
+        Self(std::sync::Arc::new(evidence))
+    }
+
+    /// The evidence, if it is a `T`.
+    pub fn downcast_ref<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
+}
+
+impl std::fmt::Debug for AuthProof {
+    /// The evidence may hold credential material; it never prints.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthProof(<opaque>)")
+    }
+}
+
+/// A resolved secret together with the evidence of whose secret it is.
+#[derive(Clone, Debug)]
+pub struct ResolvedAuth {
+    pub secret: AuthSecret,
+    pub proof: Option<AuthProof>,
+}
+
 /// Credential lookup boundary used by the server during login.
 ///
 /// Oracle authentication is challenge/response: the password never crosses
@@ -83,6 +118,16 @@ pub trait CredentialSource: Send + Sync {
     /// login challenge with, or `None` to reject the login with ORA-01017.
     fn secret_for(&self, user: &str) -> Option<AuthSecret> {
         self.password_for(user).map(AuthSecret::Password)
+    }
+
+    /// [`CredentialSource::secret_for`] plus opaque evidence of the identity
+    /// the secret belongs to. The server calls this one; the default carries
+    /// no evidence. A source whose identity can change between the lookup and
+    /// the backend open (a database catalog) overrides it and returns the
+    /// secret and the evidence from one consistent read.
+    fn resolve(&self, user: &str) -> Option<ResolvedAuth> {
+        self.secret_for(user)
+            .map(|secret| ResolvedAuth { secret, proof: None })
     }
 
     /// Whether this source accepts a single shared password for every user —

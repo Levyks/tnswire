@@ -1281,8 +1281,8 @@ async fn handle_connection<R: AsyncRuntime>(
     // verifier. The login is a challenge/response, so the server must hold the
     // password or verifier locally to verify the client's proof. An unknown
     // user with no fallback configured is rejected up front.
-    let auth_secret = match config.credentials.secret_for(&username) {
-        Some(secret) => secret,
+    let (auth_secret, auth_proof) = match config.credentials.resolve(&username) {
+        Some(resolved) => (resolved.secret, resolved.proof),
         None => {
             debug!("no credential for user {username:?}");
             tns.write_packet(
@@ -1460,6 +1460,7 @@ async fn handle_connection<R: AsyncRuntime>(
         oracle_version: config.oracle_version,
         session_id,
         profile: profile.clone(),
+        proof: auth_proof,
     };
     // The session loop drives the typed session contract: factories vend
     // native typed sessions directly.
