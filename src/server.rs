@@ -440,7 +440,7 @@ impl Server {
             && !crate::credentials::is_literal_loopback(local_addr.ip())
         {
             return Err(Error::Protocol(format!(
-                "development fallback credentials are refused on non-loopback bind {local_addr};                  configure per-user credentials or bind to loopback"
+                "development fallback credentials are refused on non-loopback bind {local_addr}; configure per-user credentials or bind to loopback"
             )));
         }
         info!("tnswire server listening on {}", local_addr);
@@ -1174,10 +1174,18 @@ async fn handle_connection<R: AsyncRuntime>(
             // This server provides no encryption and no checksumming. A
             // client that REQUIRES either cannot be served: refuse with
             // ORA-12660 (the code a listener raises on incompatible
-            // protection parameters) rather than answer with null adapters
-            // the client would take for the negotiated protection.
-            // ACCEPTED / REQUESTED clients negotiate down to none.
-            let ano = wire::parse_ano_request(&pkt.payload)?;
+            // protection parameters) when the offer positively parses as
+            // REQUIRED. ACCEPTED / REQUESTED clients negotiate down to none.
+            let ano = match wire::parse_ano_request(&pkt.payload) {
+                Ok(ano) => ano,
+                Err(error) => {
+                    // An offer this parser cannot read keeps the null-adapter
+                    // reply; a client that truly requires protection refuses
+                    // that reply itself.
+                    warn!(session_id, %error, "unreadable ANO offer; replying with null adapters");
+                    wire::AnoRequest::default()
+                }
+            };
             if let Some(what) = ano.unsatisfiable_requirement() {
                 warn!(session_id, what, "client requires a protection this listener cannot provide");
                 tns.write_refuse(12660).await?;

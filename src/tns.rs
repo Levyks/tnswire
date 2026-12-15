@@ -123,6 +123,16 @@ async fn timeout_with<R: AsyncRuntime, F: Future>(
     }
 }
 
+/// The first six bytes of a TLS record carrying a ClientHello: handshake
+/// record type 0x16, version 3.0 to 3.4, a non-zero record length, and
+/// handshake type 0x01. A TNS Connect whose total length is 0x1603 begins
+/// `16 03 00 00 01 00` and fails the last test (its sixth byte is the zero
+/// packet flags), so it is never mistaken for TLS.
+pub fn looks_like_tls_client_hello(prefix: [u8; 6]) -> bool {
+    let record_len = u16::from_be_bytes([prefix[3], prefix[4]]);
+    prefix[0] == 0x16 && prefix[1] == 0x03 && prefix[2] <= 0x04 && record_len != 0 && prefix[5] == 0x01
+}
+
 pub struct TnsStream<R: AsyncRuntime> {
     inner: TnsInner<R::Stream>,
     runtime: R,
@@ -422,12 +432,27 @@ impl<R: AsyncRuntime> TnsStream<R> {
     /// `Ok(true)` is returned. `Ok(false)` means the stream is not TLS; the
     /// inspected bytes stay buffered for [`TnsStream::read_packet`].
     pub async fn refuse_tls_client_hello(&mut self) -> Result<bool> {
-        while self.incoming.len() < 3 {
+        // One byte decides almost every connection: a TNS packet whose length
+        // is below 0x1600 does not start with 0x16. Only a first byte of 0x16
+        // followed by 0x03 needs the full six-byte record prefix, because a
+        // legitimate TNS Connect of length 0x1603 starts `16 03 00 00 01 00`.
+        while self.incoming.is_empty() {
+            self.fill_incoming().await?;
+        }
+        if self.incoming[0] != 0x16 {
+            return Ok(false);
+        }
+        while self.incoming.len() < 2 {
+            self.fill_incoming().await?;
+        }
+        if self.incoming[1] != 0x03 {
+            return Ok(false);
+        }
+        while self.incoming.len() < 6 {
             self.fill_incoming().await?;
         }
         let b = &self.incoming;
-        // TLS record: handshake(0x16), version 3.x (SSL 3.0 through TLS 1.3).
-        if b[0] == 0x16 && b[1] == 0x03 && b[2] <= 0x04 {
+        if looks_like_tls_client_hello(b[..6].try_into().expect("six bytes")) {
             let alert = [0x15u8, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
             let _ = self.inner.io_write_all(&alert).await;
             let _ = self.inner.io_flush().await;
@@ -806,6 +831,20 @@ mod tests {
             .block_on(fut);
         #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
         smol::block_on(fut);
+    }
+
+    #[test]
+    fn tls_hello_detection_does_not_mistake_a_long_tns_connect() {
+        use super::looks_like_tls_client_hello as hello;
+        // TLS 1.0 / 1.2 ClientHello record prefixes.
+        assert!(hello([0x16, 0x03, 0x01, 0x02, 0x00, 0x01]));
+        assert!(hello([0x16, 0x03, 0x03, 0x00, 0xf8, 0x01]));
+        // A 5635-byte (0x1603) TNS Connect: length, zero checksum, type 1, flags 0.
+        let connect = [0x16, 0x03, 0x00, 0x00, 0x01, 0x00];
+        assert_eq!(u16::from_be_bytes([connect[0], connect[1]]), 5635);
+        assert!(!hello(connect));
+        // A zero record length is not a record.
+        assert!(!hello([0x16, 0x03, 0x01, 0x00, 0x00, 0x01]));
     }
 
     #[test]

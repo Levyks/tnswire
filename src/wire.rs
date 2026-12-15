@@ -112,16 +112,24 @@ impl AnoRequest {
 
 const ANO_SERVICE_ENCRYPTION: u16 = 2;
 const ANO_SERVICE_INTEGRITY: u16 = 3;
-const ANO_SUB_UB1: u16 = 2;
+const ANO_SUB_ARRAY: u16 = 1;
 
-/// Parse the encryption / data-integrity levels out of an ANO request body
-/// (the payload [`is_ano_negotiation`] recognised, including the two data-flag
+/// Parse the encryption / data-integrity demands out of an ANO offer (the
+/// payload [`is_ano_negotiation`] recognised, including the two data-flag
 /// bytes). Layout: magic, u16 length, u32 version, u16 service count, u8
 /// error; per service u16 type, u16 sub-packet count, u32 error; per
-/// sub-packet u16 length, u16 type, data. The level is the one-byte
-/// sub-packet that follows the version sub-packet: 0 ACCEPTED, 1 REJECTED,
-/// 2 REQUESTED, 3 REQUIRED. A body that does not parse is an error, so the
-/// caller cannot silently treat an unreadable demand as satisfied.
+/// sub-packet u16 length, u16 type, data.
+///
+/// A client does not send its level: it sends the algorithm ids it can
+/// accept for the service as a type-1 array. Observed from ojdbc thin 23.5
+/// (offers in the tests): ACCEPTED/REQUESTED offers include id 0 (no
+/// algorithm), `oracle.net.encryption_client=REQUIRED` and
+/// `oracle.net.crypto_checksum_client=REQUIRED` offers omit it. An offer
+/// without id 0 cannot be answered with a null adapter, so it is reported as
+/// [`AnoLevel::Required`]; every other offer as [`AnoLevel::Accepted`].
+/// A body that does not parse is an error: the server logs it and keeps the
+/// null-adapter reply, which a client that truly requires protection refuses
+/// by itself.
 pub fn parse_ano_request(payload: &[u8]) -> crate::error::Result<AnoRequest> {
     let bad = |what: &str| crate::error::Error::Protocol(format!("malformed ANO request: {what}"));
     let u16_at = |at: usize| -> crate::error::Result<usize> {
@@ -147,13 +155,11 @@ pub fn parse_ano_request(payload: &[u8]) -> crate::error::Result<AnoRequest> {
             let data = payload
                 .get(at + 4..at + 4 + len)
                 .ok_or_else(|| bad("sub-packet overruns body"))?;
-            if kind == ANO_SUB_UB1 && len == 1 && level.is_none() {
-                level = Some(match data[0] {
-                    0 => AnoLevel::Accepted,
-                    1 => AnoLevel::Rejected,
-                    2 => AnoLevel::Requested,
-                    3 => AnoLevel::Required,
-                    _ => return Err(bad("unknown service level")),
+            if kind == ANO_SUB_ARRAY && level.is_none() && matches!(service, ANO_SERVICE_ENCRYPTION | ANO_SERVICE_INTEGRITY) {
+                level = Some(if !data.is_empty() && !data.contains(&0) {
+                    AnoLevel::Required
+                } else {
+                    AnoLevel::Accepted
                 });
             }
             at += 4 + len;
@@ -4463,48 +4469,31 @@ pub fn encode_oracle_number_decimal(value: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    /// An ANO offer built from the layout documented on `parse_ano_request`
-    /// (the layout of the server's own captured reply): supervisor and
-    /// authentication services plus encryption and integrity at the given
-    /// levels. Not a capture of a real client.
-    fn ano_offer(encryption: u8, integrity: u8) -> Vec<u8> {
-        let service = |kind: u16, level: Option<u8>| {
-            let mut s = Vec::new();
-            let subs: u16 = if level.is_some() { 2 } else { 1 };
-            s.extend_from_slice(&kind.to_be_bytes());
-            s.extend_from_slice(&subs.to_be_bytes());
-            s.extend_from_slice(&0u32.to_be_bytes());
-            s.extend_from_slice(&[0, 4, 0, 5, 0x15, 0, 0x10, 0]);
-            if let Some(level) = level {
-                s.extend_from_slice(&[0, 1, 0, 2, level]);
-            }
-            s
-        };
-        let mut body = Vec::new();
-        for part in [service(4, None), service(1, None), service(2, Some(encryption)), service(3, Some(integrity))] {
-            body.extend_from_slice(&part);
-        }
-        let mut out = vec![0, 0, 0xde, 0xad, 0xbe, 0xef];
-        let total = (6 + 4 + 2 + 1 + body.len()) as u16;
-        out.extend_from_slice(&total.to_be_bytes());
-        out.extend_from_slice(&[0x0b, 0x20, 0x02, 0x00, 0, 4, 0]);
-        out.extend_from_slice(&body);
-        out
+    fn unhex(h: &str) -> Vec<u8> {
+        (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
     }
 
+    // Offers captured from ojdbc11 23.5.0.24.07 thin (Java 25) connecting to
+    // this server: default configuration, then with
+    // `oracle.net.encryption_client=REQUIRED`, then with
+    // `oracle.net.crypto_checksum_client=REQUIRED`.
+    const OJDBC_DEFAULT: &str = "0000deadbeef008c175018070004000004000300000000000400051750180700080001090909090909090900120001deadbeef00030000000400040001000200030001000300000000000400051750180700020003e0e100020006fcff0002000200000000000400051750180700040001000f101100030002000000000004000517501807000500010003040506";
+    const OJDBC_ENC_REQUIRED: &str = "0000deadbeef008b175018070004000004000300000000000400051750180700080001090909090909090900120001deadbeef00030000000400040001000200030001000300000000000400051750180700020003e0e100020006fcff00020002000000000004000517501807000300010f101100030002000000000004000517501807000500010003040506";
+    const OJDBC_SUM_REQUIRED: &str = "0000deadbeef008b175018070004000004000300000000000400051750180700080001090909090909090900120001deadbeef00030000000400040001000200030001000300000000000400051750180700020003e0e100020006fcff0002000200000000000400051750180700040001000f1011000300020000000000040005175018070004000103040506";
+
     #[test]
-    fn ano_request_levels_and_unsatisfiable_requirements() {
+    fn real_ojdbc_offers_are_classified_by_their_algorithm_lists() {
         use super::{AnoLevel, parse_ano_request};
-        let r = parse_ano_request(&ano_offer(0, 2)).unwrap();
-        assert_eq!((r.encryption, r.integrity), (Some(AnoLevel::Accepted), Some(AnoLevel::Requested)));
+        let r = parse_ano_request(&unhex(OJDBC_DEFAULT)).unwrap();
+        assert_eq!((r.encryption, r.integrity), (Some(AnoLevel::Accepted), Some(AnoLevel::Accepted)));
         assert_eq!(r.unsatisfiable_requirement(), None);
-        let r = parse_ano_request(&ano_offer(3, 0)).unwrap();
+        let r = parse_ano_request(&unhex(OJDBC_ENC_REQUIRED)).unwrap();
         assert_eq!(r.unsatisfiable_requirement(), Some("encryption"));
-        let r = parse_ano_request(&ano_offer(1, 3)).unwrap();
+        let r = parse_ano_request(&unhex(OJDBC_SUM_REQUIRED)).unwrap();
         assert_eq!(r.unsatisfiable_requirement(), Some("crypto-checksumming"));
-        let mut truncated = ano_offer(3, 3);
+        let mut truncated = unhex(OJDBC_DEFAULT);
         truncated.truncate(40);
-        assert!(parse_ano_request(&truncated).is_err(), "an unreadable demand is never read as satisfied");
+        assert!(parse_ano_request(&truncated).is_err(), "unreadable offers are errors; the server keeps the null reply");
     }
 
     #[test]
