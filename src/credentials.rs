@@ -102,11 +102,37 @@ pub fn is_literal_loopback(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// A check the credential source runs on the plaintext password once the
+/// wire layer has recovered it from the client's `AUTH_PASSWORD` and proved it
+/// against the resolved secret. It lets the source verify the password against
+/// its own record and answer with the proof that identifies exactly what it
+/// verified. The wire layer never logs or keeps the password and overwrites
+/// its copy right after the call; implementations must do the same.
+pub trait PasswordVerification: Send + Sync {
+    /// The proof for `password`, or `None` to reject the login (ORA-01017).
+    fn verify(&self, password: &[u8]) -> Option<AuthProof>;
+}
+
 /// A resolved secret together with the evidence of whose secret it is.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ResolvedAuth {
     pub secret: AuthSecret,
+    /// Evidence handed to the backend as is. Replaced by the answer of
+    /// `verification` when there is one.
     pub proof: Option<AuthProof>,
+    /// Checked against the recovered plaintext password after the challenge
+    /// succeeded; its answer becomes [`crate::LoginContext::proof`].
+    pub verification: Option<std::sync::Arc<dyn PasswordVerification>>,
+}
+
+impl std::fmt::Debug for ResolvedAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedAuth")
+            .field("secret", &self.secret)
+            .field("proof", &self.proof)
+            .field("verification", &self.verification.as_ref().map(|_| "<callback>"))
+            .finish()
+    }
 }
 
 /// Credential lookup boundary used by the server during login.
@@ -139,7 +165,11 @@ pub trait CredentialSource: Send + Sync {
     /// secret and the evidence from one consistent read.
     fn resolve(&self, user: &str) -> Option<ResolvedAuth> {
         self.secret_for(user)
-            .map(|secret| ResolvedAuth { secret, proof: None })
+            .map(|secret| ResolvedAuth {
+                secret,
+                proof: None,
+                verification: None,
+            })
     }
 
     /// Whether this source accepts a single shared password for every user —

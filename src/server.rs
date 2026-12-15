@@ -848,6 +848,15 @@ fn count_outcome(
     }
 }
 
+/// A recovered plaintext password, overwritten when dropped on any path.
+struct Zeroing(Vec<u8>);
+
+impl Drop for Zeroing {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
 async fn run_connection<R: AsyncRuntime>(
     runtime: R,
     stream: R::Stream,
@@ -1318,8 +1327,8 @@ async fn handle_connection<R: AsyncRuntime>(
     // verifier. The login is a challenge/response, so the server must hold the
     // password or verifier locally to verify the client's proof. An unknown
     // user with no fallback configured is rejected up front.
-    let (auth_secret, auth_proof) = match config.credentials.resolve(&username) {
-        Some(resolved) => (resolved.secret, resolved.proof),
+    let (auth_secret, mut auth_proof, auth_verification) = match config.credentials.resolve(&username) {
+        Some(resolved) => (resolved.secret, resolved.proof, resolved.verification),
         None => {
             debug!("no credential for user {username:?}");
             tns.write_packet(
@@ -1454,7 +1463,17 @@ async fn handle_connection<R: AsyncRuntime>(
         .await?;
         return Err(Error::AuthenticationFailed(error));
     }
-    if let Err(error) = auth_state.verify_password(&auth_password) {
+    // The plaintext password is recovered only for a source that verifies it
+    // itself; it is overwritten right after that call and never logged.
+    let mut recovered_password = None;
+    let password_result = if auth_verification.is_some() {
+        auth_state
+            .verify_password_recovering(&auth_password)
+            .map(|password| recovered_password = Some(Zeroing(password)))
+    } else {
+        auth_state.verify_password(&auth_password)
+    };
+    if let Err(error) = password_result {
         tns.write_packet(
             PacketType::Data,
             &build_error_response(
@@ -1483,6 +1502,42 @@ async fn handle_connection<R: AsyncRuntime>(
         )
         .await?;
         return Err(Error::AuthenticationFailed(error));
+    }
+
+    if let Some(verification) = &auth_verification {
+        // The verification can run a slow key derivation, so it runs on the
+        // runtime's blocking pool. The password moves into a guard that
+        // overwrites it however the task ends, including a task that fails or
+        // never runs; a failed task rejects the login.
+        let password = recovered_password.take().unwrap_or_else(|| Zeroing(Vec::new()));
+        let verification = std::sync::Arc::clone(verification);
+        let proof = match tns
+            .runtime()
+            .spawn_blocking(move || verification.verify(&password.0))
+            .await
+        {
+            Ok(proof) => proof,
+            Err(_) => None,
+        };
+        match proof {
+            Some(proof) => auth_proof = Some(proof),
+            None => {
+                tns.write_packet(
+                    PacketType::Data,
+                    &build_error_response(
+                        response_completion,
+                        newer_describe_framing,
+                        oci_dialect,
+                        1017,
+                        "invalid username/password",
+                    ),
+                )
+                .await?;
+                return Err(Error::AuthenticationFailed(
+                    "credential source rejected the password".to_string(),
+                ));
+            }
+        }
     }
 
     // 8. Authentication succeeded: hand the verified login to the backend

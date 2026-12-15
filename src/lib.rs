@@ -111,7 +111,8 @@ pub mod wire;
 
 pub use backend::{DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor};
 pub use credentials::{
-    AuthProof, AuthSecret, CredentialSource, Credentials, PasswordVerifier, ResolvedAuth,
+    AuthProof, AuthSecret, CredentialSource, Credentials, PasswordVerification, PasswordVerifier,
+    ResolvedAuth,
 };
 pub use error::{Error, Result};
 pub use runtime::{AsyncJoinHandle, AsyncRuntime, AsyncTcpListener, TaskJoinError};

@@ -168,6 +168,11 @@ pub struct TnsStream<R: AsyncRuntime> {
 const READ_CHUNK: usize = 16 * 1024;
 
 impl<R: AsyncRuntime> TnsStream<R> {
+    /// The runtime this stream runs on.
+    pub(crate) fn runtime(&self) -> &R {
+        &self.runtime
+    }
+
     pub fn new(stream: R::Stream, runtime: R) -> Self {
         Self {
             inner: TnsInner::Plain(stream),
