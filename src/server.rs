@@ -846,6 +846,15 @@ fn count_outcome(
     }
 }
 
+/// A recovered plaintext password, overwritten when dropped on any path.
+struct Zeroing(Vec<u8>);
+
+impl Drop for Zeroing {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
 async fn run_connection<R: AsyncRuntime>(
     runtime: R,
     stream: R::Stream,
@@ -1423,7 +1432,7 @@ async fn handle_connection<R: AsyncRuntime>(
     let password_result = if auth_verification.is_some() {
         auth_state
             .verify_password_recovering(&auth_password)
-            .map(|password| recovered_password = Some(password))
+            .map(|password| recovered_password = Some(Zeroing(password)))
     } else {
         auth_state.verify_password(&auth_password)
     };
@@ -1459,9 +1468,20 @@ async fn handle_connection<R: AsyncRuntime>(
     }
 
     if let Some(verification) = &auth_verification {
-        let mut password = recovered_password.take().unwrap_or_default();
-        let proof = verification.verify(&password);
-        password.fill(0);
+        // The verification can run a slow key derivation, so it runs on the
+        // runtime's blocking pool. The password moves into a guard that
+        // overwrites it however the task ends, including a task that fails or
+        // never runs; a failed task rejects the login.
+        let password = recovered_password.take().unwrap_or_else(|| Zeroing(Vec::new()));
+        let verification = std::sync::Arc::clone(verification);
+        let proof = match tns
+            .runtime()
+            .spawn_blocking(move || verification.verify(&password.0))
+            .await
+        {
+            Ok(proof) => proof,
+            Err(_) => None,
+        };
         match proof {
             Some(proof) => auth_proof = Some(proof),
             None => {

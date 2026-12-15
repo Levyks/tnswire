@@ -225,13 +225,15 @@ impl AuthState {
             Verifier::V12C => aes256_decrypt_pkcs7(&combo_key, &ciphertext)?,
         };
         tracing::debug!(plaintext_len = plaintext.len(), "password proof decrypted");
-        let verified = self.check_password_plaintext(&plaintext);
+        if let Err(error) = self.check_password_plaintext(&plaintext) {
+            plaintext.fill(0);
+            return Err(error);
+        }
         let recovered = match &self.secret {
             AuthMaterial::Password(password) => plaintext.get(16..16 + password.len()).map(<[u8]>::to_vec),
             _ => plaintext.get(16..).map(<[u8]>::to_vec),
         };
         plaintext.fill(0);
-        verified?;
         recovered.ok_or_else(|| "password plaintext too short".to_string())
     }
 
