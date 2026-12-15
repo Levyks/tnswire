@@ -3855,10 +3855,9 @@ fn write_end_of_call_ext(
 fn write_dalc(buf: &mut WriteBuffer, bytes: &[u8]) {
     buf.write_ub4(bytes.len() as u32);
     if !bytes.is_empty() {
-        // CLR short form: a length byte then the bytes (values below 64).
-        debug_assert!(bytes.len() < 0x40);
-        buf.write_u8(bytes.len() as u8);
-        buf.write_bytes(bytes);
+        // CLR: a length byte and the bytes up to 252 of them, the chunked
+        // long form beyond (a long column heading).
+        buf.write_bytes_with_length(Some(bytes));
     }
 }
 
