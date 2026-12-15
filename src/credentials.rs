@@ -90,6 +90,18 @@ impl std::fmt::Debug for AuthProof {
     }
 }
 
+/// `127.0.0.0/8` or exactly `::1`. A wildcard (`0.0.0.0`, `::`,
+/// `::ffff:0.0.0.0`), an external address and every IPv4-mapped IPv6 address
+/// (even `::ffff:127.0.0.1`, which a dual-stack socket serves to the network)
+/// are not literal loopback. The embedding crate applies the same rule to its
+/// own listener policy.
+pub fn is_literal_loopback(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST,
+    }
+}
+
 /// A resolved secret together with the evidence of whose secret it is.
 #[derive(Clone, Debug)]
 pub struct ResolvedAuth {

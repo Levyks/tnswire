@@ -436,7 +436,9 @@ impl Server {
         // every user — is convenient exactly as long as it cannot be reached
         // from the network. Refuse to serve it on a wildcard or non-loopback
         // bind rather than trusting deployments to notice.
-        if self.config.credentials.is_development_fallback() && !local_addr.ip().is_loopback() {
+        if self.config.credentials.is_development_fallback()
+            && !crate::credentials::is_literal_loopback(local_addr.ip())
+        {
             return Err(Error::Protocol(format!(
                 "development fallback credentials are refused on non-loopback bind {local_addr};                  configure per-user credentials or bind to loopback"
             )));
@@ -876,8 +878,21 @@ async fn run_connection<R: AsyncRuntime>(
     }
     #[cfg(not(feature = "tcps"))]
     let _ = acceptor;
+    let mut plain = crate::tns::TnsStream::new(stream, runtime);
+    // A plaintext listener refuses TLS clients explicitly (see
+    // `refuse_tls_client_hello`); the handshake budget bounds the wait.
+    plain.set_deadline(Some(Instant::now() + config.handshake_timeout));
+    plain.set_idle_timeout(config.idle_timeout);
+    if plain.refuse_tls_client_hello().await? {
+        warn!(
+            session_id,
+            "refused a TLS (tcps) client: this listener is plaintext only; \
+             use plain tcp over loopback or a tunnel"
+        );
+        return Ok(());
+    }
     handle_connection(
-        crate::tns::TnsStream::new(stream, runtime),
+        plain,
         session_id,
         addr,
         config,
@@ -1156,7 +1171,21 @@ async fn handle_connection<R: AsyncRuntime>(
         // set `TNS_NSI_DISABLE_NA`). Reply with the null-adapter response a
         // wallet-less server sends. This alone does NOT identify OCI.
         if wire::is_ano_negotiation(&pkt.payload) {
-            debug!("NA negotiation packet; replying with null adapters");
+            // This server provides no encryption and no checksumming. A
+            // client that REQUIRES either cannot be served: refuse with
+            // ORA-12660 (the code a listener raises on incompatible
+            // protection parameters) rather than answer with null adapters
+            // the client would take for the negotiated protection.
+            // ACCEPTED / REQUESTED clients negotiate down to none.
+            let ano = wire::parse_ano_request(&pkt.payload)?;
+            if let Some(what) = ano.unsatisfiable_requirement() {
+                warn!(session_id, what, "client requires a protection this listener cannot provide");
+                tns.write_refuse(12660).await?;
+                return Err(Error::Protocol(format!(
+                    "ORA-12660: client requires {what}; this listener is plaintext only"
+                )));
+            }
+            debug!(?ano, "NA negotiation packet; replying with null adapters");
             did_na_negotiation = true;
             tns.write_packet(PacketType::Data, &wire::build_ano_negotiation_response())
                 .await?;

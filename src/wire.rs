@@ -78,6 +78,95 @@ pub fn is_ano_negotiation(payload: &[u8]) -> bool {
     payload.len() >= 6 && payload[2..6] == [0xde, 0xad, 0xbe, 0xef]
 }
 
+/// A client's requested level for one Secure Network Services feature
+/// (`SQLNET.ENCRYPTION_CLIENT`, `SQLNET.CRYPTO_CHECKSUM_CLIENT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnoLevel {
+    Accepted,
+    Rejected,
+    Requested,
+    Required,
+}
+
+/// What the client asked of the encryption and data-integrity services in
+/// its ANO offer. `None` means the offer carried no such service.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnoRequest {
+    pub encryption: Option<AnoLevel>,
+    pub integrity: Option<AnoLevel>,
+}
+
+impl AnoRequest {
+    /// The first protection the client insists on but this null-adapter
+    /// server cannot provide, if any.
+    pub fn unsatisfiable_requirement(&self) -> Option<&'static str> {
+        if self.encryption == Some(AnoLevel::Required) {
+            Some("encryption")
+        } else if self.integrity == Some(AnoLevel::Required) {
+            Some("crypto-checksumming")
+        } else {
+            None
+        }
+    }
+}
+
+const ANO_SERVICE_ENCRYPTION: u16 = 2;
+const ANO_SERVICE_INTEGRITY: u16 = 3;
+const ANO_SUB_UB1: u16 = 2;
+
+/// Parse the encryption / data-integrity levels out of an ANO request body
+/// (the payload [`is_ano_negotiation`] recognised, including the two data-flag
+/// bytes). Layout: magic, u16 length, u32 version, u16 service count, u8
+/// error; per service u16 type, u16 sub-packet count, u32 error; per
+/// sub-packet u16 length, u16 type, data. The level is the one-byte
+/// sub-packet that follows the version sub-packet: 0 ACCEPTED, 1 REJECTED,
+/// 2 REQUESTED, 3 REQUIRED. A body that does not parse is an error, so the
+/// caller cannot silently treat an unreadable demand as satisfied.
+pub fn parse_ano_request(payload: &[u8]) -> crate::error::Result<AnoRequest> {
+    let bad = |what: &str| crate::error::Error::Protocol(format!("malformed ANO request: {what}"));
+    let u16_at = |at: usize| -> crate::error::Result<usize> {
+        payload
+            .get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+            .ok_or_else(|| bad("truncated"))
+    };
+    if !is_ano_negotiation(payload) {
+        return Err(bad("missing magic"));
+    }
+    let services = u16_at(12)?;
+    let mut at = 15;
+    let mut request = AnoRequest::default();
+    for _ in 0..services {
+        let service = u16_at(at)? as u16;
+        let subs = u16_at(at + 2)?;
+        at += 8;
+        let mut level = None;
+        for _ in 0..subs {
+            let len = u16_at(at)?;
+            let kind = u16_at(at + 2)? as u16;
+            let data = payload
+                .get(at + 4..at + 4 + len)
+                .ok_or_else(|| bad("sub-packet overruns body"))?;
+            if kind == ANO_SUB_UB1 && len == 1 && level.is_none() {
+                level = Some(match data[0] {
+                    0 => AnoLevel::Accepted,
+                    1 => AnoLevel::Rejected,
+                    2 => AnoLevel::Requested,
+                    3 => AnoLevel::Required,
+                    _ => return Err(bad("unknown service level")),
+                });
+            }
+            at += 4 + len;
+        }
+        match service {
+            ANO_SERVICE_ENCRYPTION => request.encryption = level,
+            ANO_SERVICE_INTEGRITY => request.integrity = level,
+            _ => {}
+        }
+    }
+    Ok(request)
+}
+
 /// The reply to [`is_ano_negotiation`]: a Data packet carrying the null-adapter
 /// ANO response.
 pub fn build_ano_negotiation_response() -> Bytes {
@@ -4374,6 +4463,60 @@ pub fn encode_oracle_number_decimal(value: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// An ANO offer built from the layout documented on `parse_ano_request`
+    /// (the layout of the server's own captured reply): supervisor and
+    /// authentication services plus encryption and integrity at the given
+    /// levels. Not a capture of a real client.
+    fn ano_offer(encryption: u8, integrity: u8) -> Vec<u8> {
+        let service = |kind: u16, level: Option<u8>| {
+            let mut s = Vec::new();
+            let subs: u16 = if level.is_some() { 2 } else { 1 };
+            s.extend_from_slice(&kind.to_be_bytes());
+            s.extend_from_slice(&subs.to_be_bytes());
+            s.extend_from_slice(&0u32.to_be_bytes());
+            s.extend_from_slice(&[0, 4, 0, 5, 0x15, 0, 0x10, 0]);
+            if let Some(level) = level {
+                s.extend_from_slice(&[0, 1, 0, 2, level]);
+            }
+            s
+        };
+        let mut body = Vec::new();
+        for part in [service(4, None), service(1, None), service(2, Some(encryption)), service(3, Some(integrity))] {
+            body.extend_from_slice(&part);
+        }
+        let mut out = vec![0, 0, 0xde, 0xad, 0xbe, 0xef];
+        let total = (6 + 4 + 2 + 1 + body.len()) as u16;
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(&[0x0b, 0x20, 0x02, 0x00, 0, 4, 0]);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn ano_request_levels_and_unsatisfiable_requirements() {
+        use super::{AnoLevel, parse_ano_request};
+        let r = parse_ano_request(&ano_offer(0, 2)).unwrap();
+        assert_eq!((r.encryption, r.integrity), (Some(AnoLevel::Accepted), Some(AnoLevel::Requested)));
+        assert_eq!(r.unsatisfiable_requirement(), None);
+        let r = parse_ano_request(&ano_offer(3, 0)).unwrap();
+        assert_eq!(r.unsatisfiable_requirement(), Some("encryption"));
+        let r = parse_ano_request(&ano_offer(1, 3)).unwrap();
+        assert_eq!(r.unsatisfiable_requirement(), Some("crypto-checksumming"));
+        let mut truncated = ano_offer(3, 3);
+        truncated.truncate(40);
+        assert!(parse_ano_request(&truncated).is_err(), "an unreadable demand is never read as satisfied");
+    }
+
+    #[test]
+    fn literal_loopback_excludes_wildcards_and_mapped_addresses() {
+        use crate::credentials::is_literal_loopback as lb;
+        for (ip, want) in [
+            ("127.0.0.1", true), ("127.9.9.9", true), ("::1", true), ("0.0.0.0", false), ("::", false),
+            ("::ffff:127.0.0.1", false), ("::ffff:0.0.0.0", false), ("10.0.0.5", false),
+        ] {
+            assert_eq!(lb(ip.parse().unwrap()), want, "{ip}");
+        }
+    }
     #[test]
     fn compile_caps_advertise_big_chunk_clr() {
         // write_bytes_with_length always emits big-chunk CLR framing; the

@@ -414,6 +414,43 @@ impl<R: AsyncRuntime> TnsStream<R> {
         }
     }
 
+    /// Wait for the first bytes of a plaintext connection and refuse a TLS
+    /// ClientHello (`tcps://` or `ssl_server_dn_match` clients): this listener
+    /// does not terminate TLS, and TNS framing would otherwise read the
+    /// handshake as a garbage packet header. A fatal `handshake_failure`
+    /// alert is written so the client reports a TLS failure at once, and
+    /// `Ok(true)` is returned. `Ok(false)` means the stream is not TLS; the
+    /// inspected bytes stay buffered for [`TnsStream::read_packet`].
+    pub async fn refuse_tls_client_hello(&mut self) -> Result<bool> {
+        while self.incoming.len() < 3 {
+            self.fill_incoming().await?;
+        }
+        let b = &self.incoming;
+        // TLS record: handshake(0x16), version 3.x (SSL 3.0 through TLS 1.3).
+        if b[0] == 0x16 && b[1] == 0x03 && b[2] <= 0x04 {
+            let alert = [0x15u8, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
+            let _ = self.inner.io_write_all(&alert).await;
+            let _ = self.inner.io_flush().await;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Refuse the connection with a TNS REFUSE packet naming `ora_code`, the
+    /// way a listener refuses a connect it cannot serve; clients report it as
+    /// `ORA-<code>`.
+    pub async fn write_refuse(&mut self, ora_code: u32) -> Result<()> {
+        let data = format!(
+            "(DESCRIPTION=(TMP=)(VSNNUM=0)(ERR={ora_code})(ERROR_STACK=(ERROR=(CODE={ora_code})(EMFI=4))))"
+        );
+        let mut payload = Vec::with_capacity(4 + data.len());
+        payload.push(0x00); // user reason
+        payload.push(0x00); // system reason
+        payload.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        payload.extend_from_slice(data.as_bytes());
+        self.write_packet(PacketType::Refuse, &payload).await
+    }
+
     pub async fn write_packet(&mut self, packet_type: PacketType, payload: &[u8]) -> Result<()> {
         self.write_packet_flags(packet_type, 0x00, payload).await
     }
