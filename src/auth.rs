@@ -204,17 +204,38 @@ impl AuthState {
     }
 
     pub fn verify_password(&self, auth_password_hex: &str) -> Result<(), String> {
+        self.verify_password_recovering(auth_password_hex)
+            .map(|mut password| password.fill(0))
+    }
+
+    /// [`AuthState::verify_password`] that also hands back the plaintext
+    /// password the client proved knowledge of (the bytes after the 16-byte
+    /// random prefix of the decrypted `AUTH_PASSWORD`), for a caller that must
+    /// check it against a verifier of its own. The caller owns the secret: it
+    /// must not log it and should overwrite it once used.
+    pub fn verify_password_recovering(&self, auth_password_hex: &str) -> Result<Vec<u8>, String> {
         let ciphertext = hex::decode(auth_password_hex).map_err(|e| e.to_string())?;
         let combo_key = self.combo_key();
         tracing::debug!(
             ciphertext_len = ciphertext.len(),
             "verifying password proof"
         );
-        let plaintext = match self.verifier {
+        let mut plaintext = match self.verifier {
             Verifier::V11G => aes192_decrypt_pkcs7(&combo_key, &ciphertext)?,
             Verifier::V12C => aes256_decrypt_pkcs7(&combo_key, &ciphertext)?,
         };
         tracing::debug!(plaintext_len = plaintext.len(), "password proof decrypted");
+        let verified = self.check_password_plaintext(&plaintext);
+        let recovered = match &self.secret {
+            AuthMaterial::Password(password) => plaintext.get(16..16 + password.len()).map(<[u8]>::to_vec),
+            _ => plaintext.get(16..).map(<[u8]>::to_vec),
+        };
+        plaintext.fill(0);
+        verified?;
+        recovered.ok_or_else(|| "password plaintext too short".to_string())
+    }
+
+    fn check_password_plaintext(&self, plaintext: &[u8]) -> Result<(), String> {
         match &self.secret {
             AuthMaterial::Password(password) => {
                 if plaintext.len() < 16 + password.len() {
@@ -464,6 +485,8 @@ mod tests {
         proof_plain.extend_from_slice(password);
         let proof_hex = hex_upper(&aes192_encrypt_pkcs7(&combo_key, &proof_plain));
         state.verify_password(&proof_hex).unwrap();
+        // The plaintext the client proved is recoverable, in this verifier mode too.
+        assert_eq!(state.verify_password_recovering(&proof_hex).unwrap(), password);
 
         let svr = state.svr_response();
         let marker = aes192_decrypt_pkcs7_client(&combo_key, &svr);
@@ -516,6 +539,8 @@ mod tests {
         proof_plain.extend_from_slice(password);
         let proof_hex = hex_upper(&aes256_encrypt_pkcs7(&combo_key, &proof_plain));
         state.verify_password(&proof_hex).unwrap();
+        // The plaintext the client proved is recoverable, in this verifier mode too.
+        assert_eq!(state.verify_password_recovering(&proof_hex).unwrap(), password);
 
         let mut speedy_plain = vec![0x8Cu8; 16];
         speedy_plain.extend_from_slice(&client_speedy);
