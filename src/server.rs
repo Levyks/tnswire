@@ -229,6 +229,9 @@ pub struct ServerConfig {
     /// Maximum time one socket write may make no progress before the session
     /// ends. `None` disables the bound.
     pub write_timeout: Option<Duration>,
+    /// Observes the duration of every socket write of a session, for
+    /// profiling. `None`: writes are not timed.
+    pub write_observer: Option<crate::tns::WriteObserver>,
     /// How long the convenience [`Server::run`] wrapper waits for in-flight
     /// sessions after a shutdown signal before aborting them. Embedded hosts
     /// pass their own grace to [`ServerHandle::shutdown`].
@@ -328,6 +331,7 @@ impl Default for ServerConfig {
             credentials: Arc::new(crate::credentials::Credentials::default()),
             idle_timeout: Some(Duration::from_secs(15 * 60)),
             write_timeout: Some(Duration::from_secs(30)),
+            write_observer: None,
             shutdown_grace: Duration::from_secs(30),
             oracle_version: OracleVersion::default(),
             db_unique_name: "TNSWIRE".to_string(),
@@ -1080,6 +1084,7 @@ async fn handle_connection<R: AsyncRuntime>(
 ) -> Result<()> {
     tns.set_idle_timeout(config.idle_timeout);
     tns.set_write_timeout(config.write_timeout);
+    tns.set_write_observer(config.write_observer.clone());
     // Lifecycle hooks exist for the whole connection — Accept/Close pairing is
     // exact even when the client never completes login.
     let hooks = HookState {
@@ -3660,5 +3665,13 @@ mod budget_tests {
         cache.insert(3u16, "z");
         assert_eq!(cache.get(&1), None, "oldest distinct insertion evicted");
         assert_eq!(cache.get(&3), Some(&"z"));
+    }
+}
+
+#[cfg(all(test, any(feature = "runtime-tokio", feature = "runtime-smol")))]
+mod write_observer_config {
+    #[test]
+    fn writes_are_not_timed_unless_an_observer_is_set() {
+        assert!(super::ServerConfig::default().write_observer.is_none());
     }
 }

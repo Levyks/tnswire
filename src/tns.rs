@@ -133,12 +133,18 @@ pub fn looks_like_tls_client_hello(prefix: [u8; 6]) -> bool {
     prefix[0] == 0x16 && prefix[1] == 0x03 && prefix[2] <= 0x04 && record_len != 0 && prefix[5] == 0x01
 }
 
+/// Called after each write to the peer with the time it took, including any
+/// wait for the peer to accept the bytes. It runs on the connection task and
+/// must not block.
+pub type WriteObserver = std::sync::Arc<dyn Fn(Duration) + Send + Sync>;
+
 pub struct TnsStream<R: AsyncRuntime> {
     inner: TnsInner<R::Stream>,
     runtime: R,
     mode: SduMode,
     idle_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
+    write_observer: Option<WriteObserver>,
     /// OCI thick clients frame their Fetch request with the full declared
     /// length and little-endian fixed fields, so the oracle-rs frame-completion
     /// fixup below must be skipped for them.
@@ -181,6 +187,7 @@ impl<R: AsyncRuntime> TnsStream<R> {
             mode: SduMode::Small,
             idle_timeout: None,
             write_timeout: None,
+            write_observer: None,
             oci_client: false,
             incoming: BytesMut::new(),
             scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
@@ -202,6 +209,7 @@ impl<R: AsyncRuntime> TnsStream<R> {
             mode: SduMode::Small,
             idle_timeout: None,
             write_timeout: None,
+            write_observer: None,
             oci_client: false,
             incoming: BytesMut::new(),
             scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
@@ -243,9 +251,25 @@ impl<R: AsyncRuntime> TnsStream<R> {
         self.write_timeout = write_timeout;
     }
 
+    /// Report the duration of every later socket write to `observer`. No clock
+    /// is read while none is set.
+    pub fn set_write_observer(&mut self, observer: Option<WriteObserver>) {
+        self.write_observer = observer;
+    }
+
+    /// Write all of `buf` and flush, timing it for the observer.
+    async fn send(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        let started = self.write_observer.as_ref().map(|_| Instant::now());
+        let sent = self.send_all(buf).await;
+        if let Some((observer, started)) = self.write_observer.as_ref().zip(started) {
+            observer(started.elapsed());
+        }
+        sent
+    }
+
     /// Write all of `buf` and flush, restarting the write deadline after every
     /// accepted byte so a slow but live reader is never cut off.
-    async fn send(&mut self, mut buf: &[u8]) -> std::io::Result<()> {
+    async fn send_all(&mut self, mut buf: &[u8]) -> std::io::Result<()> {
         let timeout = self.write_timeout;
         let runtime = self.runtime.clone();
         let stalled = || {
