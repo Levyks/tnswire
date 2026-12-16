@@ -101,12 +101,13 @@ pub struct DescribeCaps {
     /// scale as a compact `sb1` on the jdbc describe path.
     pub report_number_scale: bool,
     /// Promote a `BINARY_FLOAT` / `BINARY_DOUBLE` column to the native Oracle
-    /// type (100 / 101). Only python-oracledb thin decodes those from the wire
-    /// correctly today.
+    /// type (100 / 101). Compact-describe thin clients (python-oracledb thin
+    /// and oracle-rs) decode these; ojdbc/ODP.NET and OCI do not.
     pub native_binary_floats: bool,
     /// Emit `INTERVAL YEAR TO MONTH` / `DAY TO SECOND` columns as the native
-    /// Oracle types (182 / 183). python-oracledb thin decodes them; the others
-    /// get an Oracle-style text rendering instead.
+    /// Oracle types (182 / 183). Compact-describe thin clients (python-oracledb
+    /// thin and oracle-rs) decode them; the others get an Oracle-style text
+    /// rendering instead.
     pub native_intervals: bool,
     /// Describe backend timestamp columns as the native Oracle `TIMESTAMP`
     /// (180) / `TIMESTAMP WITH TIME ZONE` (181) types.
@@ -153,8 +154,7 @@ impl DescribeCaps {
         oci_dialect: bool,
         na_without_version_list: bool,
     ) -> Self {
-        let thin_strict = response_completion && !newer_describe_framing;
-        let _ = na_without_version_list; // scale compactness is a wire concern
+        let _ = (response_completion, na_without_version_list); // scale compactness is a wire concern
         Self {
             // ojdbc and ODP.NET both need compact sb1 scale on the jdbc
             // describe path. Both get real NUMBER(p,s) / TIMESTAMP scale.
@@ -205,8 +205,33 @@ mod describe_caps_tests {
         assert!(caps.report_number_scale);
         assert!(caps.native_timestamps);
         assert!(caps.native_binary_floats);
+        assert!(caps.native_intervals);
         assert!(!caps.datetime_as_date);
         assert!(caps.lob_locators);
         assert!(!DescribeCaps::for_client(true, true, false, false).lob_locators);
+    }
+
+    #[test]
+    fn legacy_compact_thin_oracle_rs_gets_native_floats_and_intervals() {
+        // oracle-rs omits the response-completion capability (false) and
+        // negotiates compact describe (newer_describe_framing = false).
+        let caps = DescribeCaps::for_client(false, false, false, false);
+        assert!(caps.native_binary_floats, "oracle-rs decodes type 101");
+        assert!(caps.native_intervals, "oracle-rs decodes types 182/183");
+        assert!(caps.lob_locators);
+        assert!(!caps.oci);
+    }
+
+    #[test]
+    fn newer_and_oci_describes_keep_text_numbers_floats_and_intervals() {
+        for caps in [
+            DescribeCaps::for_client(true, true, false, false),
+            DescribeCaps::for_client(true, true, false, true),
+            DescribeCaps::for_client(true, false, true, false),
+        ] {
+            assert!(!caps.native_binary_floats);
+            assert!(!caps.native_intervals);
+            assert!(!caps.lob_locators);
+        }
     }
 }

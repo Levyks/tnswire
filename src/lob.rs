@@ -231,10 +231,19 @@ pub fn parse_define_request(payload: &[u8]) -> Option<DefineRequest> {
         for _ in 0..13 {
             buf.read_ub4()?; // al8i4
         }
-        if columns > buf.remaining() {
+        const MIN_DEFINE_BYTES: usize = 13;
+        let Some(capacity) = ReadBuffer::validated_capacity(
+            columns,
+            buf.remaining(),
+            MIN_DEFINE_BYTES,
+            crate::wire::MAX_BINDS,
+            std::mem::size_of::<u8>(),
+        )
+        .ok()
+        else {
             return Ok(None);
-        }
-        let mut column_types = Vec::with_capacity(columns);
+        };
+        let mut column_types = Vec::with_capacity(capacity);
         for _ in 0..columns {
             column_types.push(buf.read_u8()?);
             buf.read_u8()?; // flags
@@ -523,6 +532,142 @@ mod tests {
         assert!(store.get(&second).is_some());
         let request = parse_lob_request(&request_frame(OP_READ, &first, 1, 6)).unwrap();
         assert!(answer_lob_request(&request, &store, false).is_err());
+    }
+
+    #[test]
+    fn define_reply_uses_the_20c_end_of_call_layout_without_response_completion() {
+        let columns = vec![ColumnMeta::varchar("C", 10)];
+        let rows = vec![vec![Some(b"ab".to_vec())]];
+        let mut store = LobStore::new(1024);
+        let define = build_rows_response(
+            &columns,
+            rows.clone(),
+            &[false],
+            &mut store,
+            false,
+            false,
+            RowsReply::Define,
+        );
+
+        let mut want = WriteBuffer::new();
+        want.write_u16_be(0);
+        wire::write_row_header(&mut want);
+        want.write_u8(TTC_ROW_DATA);
+        want.write_bytes_with_length(Some(b"ab"));
+        wire::write_end_of_call(
+            &mut want,
+            1403,
+            Some("ORA-01403: no data found"),
+            0,
+            false,
+            0,
+        );
+        assert_eq!(define, want.freeze());
+
+        let fetch = build_rows_response(
+            &columns,
+            rows.clone(),
+            &[false],
+            &mut store,
+            false,
+            false,
+            RowsReply::Fetch,
+        );
+        assert_ne!(define, fetch, "Fetch keeps the short oracle-rs end-of-call");
+
+        let completed = build_rows_response(
+            &columns,
+            rows,
+            &[false],
+            &mut store,
+            false,
+            true,
+            RowsReply::Define,
+        );
+        assert_eq!(
+            completed.last().copied(),
+            Some(wire::TTC_MSG_END_OF_RESPONSE),
+            "response-completion clients still get END_OF_RESPONSE"
+        );
+    }
+
+    fn define_request_frame(columns: u32, column_bytes: &[u8]) -> Vec<u8> {
+        let mut buf = WriteBuffer::new();
+        buf.write_u16_be(0);
+        buf.write_u8(0x03);
+        buf.write_u8(0x5e);
+        buf.write_u8(1);
+        buf.write_ub4(EXEC_OPTION_DEFINE);
+        buf.write_ub4(1); // cursor id
+        buf.write_u8(0); // sql pointer
+        buf.write_ub4(0); // sql length
+        buf.write_u8(0); // al8i4 pointer
+        buf.write_ub4(0); // al8i4 length
+        buf.write_u8(0);
+        buf.write_u8(0);
+        buf.write_ub4(0); // prefetch buffer
+        buf.write_ub4(10); // prefetch rows
+        buf.write_ub4(0); // max long
+        buf.write_u8(0); // binds pointer
+        buf.write_ub4(0); // bind count
+        for _ in 0..5 {
+            buf.write_u8(0);
+        }
+        buf.write_u8(1); // defines pointer
+        buf.write_ub4(columns);
+        buf.write_ub4(0); // registration id
+        for _ in 0..3 {
+            buf.write_u8(0);
+        }
+        buf.write_ub4(0);
+        buf.write_u8(0);
+        buf.write_ub4(0);
+        buf.write_ub4(0);
+        buf.write_u8(0);
+        buf.write_ub4(0);
+        buf.write_u8(0);
+        for _ in 0..2 {
+            buf.write_ub4(0);
+            buf.write_u8(0);
+        }
+        buf.write_ub4(0);
+        buf.write_u8(0);
+        buf.write_ub4(0);
+        for _ in 0..13 {
+            buf.write_ub4(0);
+        }
+        buf.write_bytes(column_bytes);
+        buf.freeze().to_vec()
+    }
+
+    #[test]
+    fn define_parse_checks_column_count_before_allocating() {
+        assert_eq!(
+            parse_define_request(&define_request_frame(0, &[])),
+            Some(DefineRequest {
+                cursor_id: 1,
+                prefetch: 10,
+                column_types: Vec::new(),
+            })
+        );
+
+        let mut two = Vec::new();
+        for ty in [TYPE_LONG, 112u8] {
+            two.extend_from_slice(&[ty, 0, 0, 0]);
+            two.extend_from_slice(&[0; 9]);
+        }
+        let parsed = parse_define_request(&define_request_frame(2, &two)).unwrap();
+        assert_eq!(parsed.column_types, vec![TYPE_LONG, 112]);
+        assert_eq!(parsed.inline_columns(), vec![true, false]);
+
+        assert_eq!(
+            parse_define_request(&define_request_frame(u32::MAX, &[])),
+            None,
+            "hostile column count must not allocate"
+        );
+        // Count within the protocol limit but requiring more bytes than the
+        // frame contains is rejected too.
+        assert_eq!(parse_define_request(&define_request_frame(1000, &two)), None);
     }
 
     #[test]

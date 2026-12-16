@@ -1075,6 +1075,29 @@ impl BufferedCursor {
     }
 }
 
+/// Rows delivered in the Execute reply before client-driven Fetch.
+///
+/// oracle-rs negotiates no response-completion capability and sends a prefetch
+/// of 1 for statements its classifier does not treat as queries; it still
+/// consumes the whole first Execute batch, so legacy compact clients get the
+/// normal query prefetch, bounded like the strict path.
+fn first_batch_rows(oci_dialect: bool, response_completion: bool, prefetch: u32) -> usize {
+    const DEFAULT_BATCH: usize = 100;
+    const MAX_BATCH: usize = 50_000;
+    if oci_dialect {
+        // OCI's row buffer is sized to its prefetch count (2 by default); it
+        // reads exactly that many from the Execute reply and pulls the rest
+        // with Fetch.
+        2
+    } else if !response_completion {
+        (prefetch as usize).clamp(DEFAULT_BATCH, MAX_BATCH)
+    } else if prefetch == 0 {
+        DEFAULT_BATCH
+    } else {
+        (prefetch as usize).min(MAX_BATCH)
+    }
+}
+
 async fn handle_connection<R: AsyncRuntime>(
     mut tns: TnsStream<R>,
     session_id: u64,
@@ -2284,23 +2307,11 @@ async fn handle_connection<R: AsyncRuntime>(
                             // and delivered via Execute + client-driven Fetch.
                             // The first batch honors the client's
                             // prefetch/array size.
-                            let batch = if oci_dialect {
-                                // OCI's row buffer is sized to its prefetch
-                                // count (2 by default); it reads exactly that
-                                // many from the Execute reply and pulls the
-                                // rest with Fetch.
-                                2
-                            } else if !response_completion {
-                                // oracle-rs has no continuation flag and sends
-                                // a prefetch of 1 for statements its classifier
-                                // does not recognize as queries; deliver the
-                                // first batch at its normal query prefetch.
-                                execute.prefetch.max(100) as usize
-                            } else if execute.prefetch == 0 {
-                                100
-                            } else {
-                                (execute.prefetch as usize).min(50_000)
-                            };
+                            let batch = first_batch_rows(
+                                oci_dialect,
+                                response_completion,
+                                execute.prefetch,
+                            );
                             match race_break(
                                 &mut tns,
                                 session.as_ref(),
@@ -3416,6 +3427,23 @@ mod tests {
                 "error explains the pairing: {error}"
             );
         });
+    }
+
+    #[test]
+    fn first_batch_rows_honors_legacy_prefetch_with_a_bound() {
+        // OCI always pulls its 2-row buffer; legacy no-response-completion
+        // clients get at least the normal query prefetch and never an
+        // unbounded declared count.
+        assert_eq!(first_batch_rows(true, true, 0), 2);
+        assert_eq!(first_batch_rows(false, false, 0), 100);
+        assert_eq!(first_batch_rows(false, false, 1), 100);
+        assert_eq!(first_batch_rows(false, false, 50), 100);
+        assert_eq!(first_batch_rows(false, false, 200), 200);
+        assert_eq!(first_batch_rows(false, false, 50_000), 50_000);
+        assert_eq!(first_batch_rows(false, false, u32::MAX), 50_000);
+        assert_eq!(first_batch_rows(false, true, 0), 100);
+        assert_eq!(first_batch_rows(false, true, 1), 1);
+        assert_eq!(first_batch_rows(false, true, 200_000), 50_000);
     }
 
     #[test]

@@ -885,6 +885,12 @@ pub fn parse_auth_phase_one_request(payload: &[u8]) -> Result<(String, AuthParam
     parse_auth_request(payload)
 }
 
+/// Largest authentication key/value list the decoder will accept; every pair
+/// needs at least four bytes on the wire (`key_len`, key prefix, `val_len`,
+/// flags), so the declared count is checked against remaining bytes too.
+const MAX_AUTH_PAIRS: usize = 65_535;
+const MIN_AUTH_PAIR_BYTES: usize = 4;
+
 fn parse_auth_request(payload: &[u8]) -> Result<(String, AuthParameters)> {
     let mut buf = ReadBuffer::from_slice(payload);
     let _flags = buf.read_u16_be()?;
@@ -902,7 +908,20 @@ fn parse_auth_request(payload: &[u8]) -> Result<(String, AuthParameters)> {
     let user_len = buf.read_ub4()?;
     let _auth_mode = buf.read_ub4()?;
     let _list_ptr = buf.read_u8()?;
-    let pair_count = buf.read_ub4()?;
+    let pair_count = buf.read_ub4()? as usize;
+    let pair_capacity = ReadBuffer::validated_capacity(
+        pair_count,
+        buf.remaining(),
+        MIN_AUTH_PAIR_BYTES,
+        MAX_AUTH_PAIRS,
+        std::mem::size_of::<(String, Vec<u8>)>(),
+    )
+    .map_err(|_| {
+        Error::Protocol(format!(
+            "auth parameter count {pair_count} does not fit the remaining {} bytes",
+            buf.remaining()
+        ))
+    })?;
     let _out_ptr = buf.read_u8()?;
     let _out_count_ptr = buf.read_u8()?;
     // Username framing differs by client. python-oracledb thin and oracle-rs
@@ -921,7 +940,7 @@ fn parse_auth_request(payload: &[u8]) -> Result<(String, AuthParameters)> {
         _ => String::new(),
     };
 
-    let mut pairs = Vec::new();
+    let mut pairs = Vec::with_capacity(pair_capacity);
     for _ in 0..pair_count {
         let _key_len = buf.read_ub4()?;
         let key = buf.read_string_with_length()?.unwrap_or_default();
@@ -1103,7 +1122,103 @@ pub fn parse_execute_cursor_id(payload: &[u8]) -> Option<u16> {
 
 /// Oracle's per-statement bind limit (ORA-01745 above it). A long IN-list or
 /// a wide batch easily exceeds a smaller ad-hoc cap.
-const MAX_BINDS: usize = 65_535;
+pub(crate) const MAX_BINDS: usize = 65_535;
+/// Largest array-batch iteration count accepted for a thin or OCI Execute.
+const MAX_ARRAY_ITERS: usize = 1_000_000;
+/// Minimum bytes one thin bind descriptor consumes (compact ub4/ub8 fields).
+const MIN_BIND_DESCRIPTOR_BYTES: usize = 12;
+/// Prefix that marks a malformed count error so the ojdbc scan fallback cannot
+/// silently reinterpret a hostile execute count as a no-bind statement.
+const EXECUTE_COUNT_ERROR: &str = "execute count: ";
+
+fn execute_count_error(detail: impl std::fmt::Display) -> Error {
+    Error::Protocol(format!("{EXECUTE_COUNT_ERROR}{detail}"))
+}
+
+fn is_execute_count_error(error: &Error) -> bool {
+    matches!(error, Error::Protocol(message) if message.starts_with(EXECUTE_COUNT_ERROR))
+}
+
+/// Validate a declared execute count before any container allocation. Counts
+/// over the protocol limit are malformed immediately; counts that cannot fit
+/// in the bytes already present are reported as underflow so the session loop
+/// can pull a continuation fragment before deciding it is malformed.
+fn validate_declared_count(
+    declared: usize,
+    available: usize,
+    min_bytes_per_item: usize,
+    max_items: usize,
+    what: &str,
+) -> Result<()> {
+    if declared > max_items {
+        return Err(execute_count_error(format!(
+            "{what} {declared} exceeds limit {max_items}"
+        )));
+    }
+    if min_bytes_per_item > 0 && declared > available / min_bytes_per_item {
+        return Err(Error::BufferUnderflow {
+            needed: declared.saturating_mul(min_bytes_per_item),
+            available,
+        });
+    }
+    Ok(())
+}
+
+struct ThinDeclaredCounts {
+    num_binds: usize,
+    binds_ptr: u8,
+}
+
+/// Read the fixed thin Execute preamble far enough to validate the declared
+/// bind count before the strict parser allocates anything. Returns `Ok(None)`
+/// when the preamble is absent, truncated (normal parsing reports underflow),
+/// or carries no SQL (a cursor re-execute/define frame).
+fn thin_execute_declared_counts(payload: &[u8]) -> Result<Option<ThinDeclaredCounts>> {
+    let mut buf = ReadBuffer::from_slice(payload);
+    let parsed = (|| -> Result<Option<ThinDeclaredCounts>> {
+        buf.read_u16_be()?; // data flags
+        buf.read_u8()?; // message type
+        buf.read_u8()?; // function
+        buf.read_u8()?; // sequence
+        buf.read_ub4()?; // exec options
+        buf.read_ub4()?; // cursor id
+        let sql_ptr = buf.read_u8()?;
+        let sql_len = buf.read_ub4()?;
+        if sql_ptr == 0 || sql_len == 0 {
+            return Ok(None);
+        }
+        buf.read_u8()?; // vector pointer
+        buf.read_ub4()?; // al8i4 array length
+        buf.read_u8()?; // al8o4 pointer
+        buf.read_u8()?; // al8o4l pointer
+        buf.read_ub4()?; // prefetch buffer size
+        buf.read_ub4()?; // prefetch row count
+        buf.read_ub4()?; // max long size
+        let binds_ptr = buf.read_u8()?;
+        let num_binds = buf.read_ub4()? as usize;
+        Ok(Some(ThinDeclaredCounts {
+            num_binds,
+            binds_ptr,
+        }))
+    })();
+    let Some(counts) = (match parsed {
+        Ok(counts) => counts,
+        Err(Error::BufferUnderflow { .. }) => None,
+        Err(e) => return Err(e),
+    }) else {
+        return Ok(None);
+    };
+    validate_declared_count(
+        counts.num_binds,
+        buf.remaining(),
+        1,
+        MAX_BINDS,
+        "bind count",
+    )?;
+    ReadBuffer::checked_capacity(counts.num_binds, std::mem::size_of::<u8>())
+        .map_err(|_| execute_count_error("bind count exceeds retained capacity"))?;
+    Ok(Some(counts))
+}
 
 pub fn parse_execute_request(payload: &[u8]) -> Result<ExecuteRequest> {
     // oracle-rs and python-oracledb thin write an execute preamble with a fixed
@@ -1111,23 +1226,36 @@ pub fn parse_execute_request(payload: &[u8]) -> Result<ExecuteRequest> {
     // has a different number of trailing option pointers, so the strict parse
     // desyncs on it; fall back to a content scan that finds the SQL and binds
     // without counting the variant preamble fields.
-    match parse_execute_strict(payload) {
-        Ok(request) => Ok(request),
+    let declared = thin_execute_declared_counts(payload)?;
+    let request = match parse_execute_strict(payload) {
+        Ok(request) => request,
+        Err(error) if is_execute_count_error(&error) => return Err(error),
         Err(_) => match parse_execute_scan(payload) {
-            Ok(request) => Ok(request),
+            Ok(request) => request,
             // A fragmented Execute commonly arrives one TNS DATA packet
             // short. Preserve that underflow (rather than the strict parser's
             // incidental SQL-length mismatch) so the session loop can pull the
             // continuation packet and parse again.
-            Err(scan_err @ Error::BufferUnderflow { .. }) => Err(scan_err),
+            Err(scan_err @ Error::BufferUnderflow { .. }) => return Err(scan_err),
             // The strict layout only matches oracle-rs/python-oracledb exactly;
             // on ojdbc variant frames it desyncs incidentally (misleading
             // "SQL length does not match header"), while the scan parses the
             // content and fails only for the real reason. Never mask the
             // accurate scan error behind the strict desync artifact.
-            Err(scan_err) => Err(scan_err),
+            Err(scan_err) => return Err(scan_err),
         },
+    };
+    if let Some(counts) = declared
+        && counts.num_binds > 0
+        && counts.binds_ptr != 0
+        && request.bind_types.is_empty()
+    {
+        return Err(execute_count_error(format!(
+            "declared {} bind(s) but the frame carries no bind descriptor",
+            counts.num_binds
+        )));
     }
+    Ok(request)
 }
 
 /// Is this thin Execute frame structurally truncated? This is a framing
@@ -1220,7 +1348,16 @@ fn parse_execute_strict(payload: &[u8]) -> Result<ExecuteRequest> {
         }
     }
 
-    let mut bind_types = Vec::with_capacity(num_binds);
+    validate_declared_count(num_binds, buf.remaining(), 1, MAX_BINDS, "bind count")?;
+    let bind_types_capacity = ReadBuffer::bounded_capacity(
+        num_binds,
+        buf.remaining(),
+        MIN_BIND_DESCRIPTOR_BYTES,
+        MAX_BINDS,
+        std::mem::size_of::<u8>(),
+    )
+    .map_err(|_| execute_count_error("bind count exceeds retained capacity"))?;
+    let mut bind_types = Vec::with_capacity(bind_types_capacity);
     let mut row_marker_already_read = false;
     if binds_ptr != 0 {
         loop {
@@ -1265,7 +1402,15 @@ fn parse_execute_strict(payload: &[u8]) -> Result<ExecuteRequest> {
         }
     }
 
-    let mut binds = Vec::with_capacity(num_binds);
+    let binds_capacity = ReadBuffer::bounded_capacity(
+        bind_types.len(),
+        buf.remaining(),
+        1,
+        MAX_BINDS,
+        std::mem::size_of::<BindValue>(),
+    )
+    .map_err(|_| execute_count_error("bind capacity exceeds retained capacity"))?;
+    let mut binds = Vec::with_capacity(binds_capacity);
     let mut bind_rows: Vec<Vec<BindValue>> = Vec::new();
     if num_binds > 0 {
         let row_marker = if row_marker_already_read {
@@ -1312,6 +1457,20 @@ fn parse_execute_strict(payload: &[u8]) -> Result<ExecuteRequest> {
         // Array bind / batch DML: iterations 1.. each carry their own `0x07`
         // RowData marker followed by a full value row. Row 0 is `binds`.
         if num_iters > 1 {
+            let iterations = num_iters as usize;
+            if iterations > MAX_ARRAY_ITERS {
+                return Err(execute_count_error(format!(
+                    "array iteration count {iterations} exceeds limit {MAX_ARRAY_ITERS}"
+                )));
+            }
+            let min_row_bytes = 1usize.saturating_add(bind_types.len());
+            let remaining_rows = iterations.saturating_sub(1);
+            if remaining_rows > buf.remaining() / min_row_bytes {
+                return Err(Error::BufferUnderflow {
+                    needed: remaining_rows.saturating_mul(min_row_bytes),
+                    available: buf.remaining(),
+                });
+            }
             bind_rows.push(std::mem::take(&mut binds));
             for _ in 1..num_iters {
                 match buf.read_u8() {
@@ -1324,7 +1483,15 @@ fn parse_execute_strict(payload: &[u8]) -> Result<ExecuteRequest> {
                     Err(Error::BufferUnderflow { .. }) => break,
                     Err(e) => return Err(e),
                 }
-                let mut row = Vec::with_capacity(bind_types.len());
+                let row_capacity = ReadBuffer::bounded_capacity(
+                    bind_types.len(),
+                    buf.remaining(),
+                    1,
+                    MAX_BINDS,
+                    std::mem::size_of::<BindValue>(),
+                )
+                .map_err(|_| execute_count_error("bind row exceeds retained capacity"))?;
+                let mut row = Vec::with_capacity(row_capacity);
                 for &oracle_type in &bind_types {
                     match buf.read_bytes_with_length() {
                         Ok(raw) => row.push(decode_bind_value(oracle_type, raw)?),
@@ -1448,7 +1615,15 @@ fn parse_execute_scan(payload: &[u8]) -> Result<ExecuteRequest> {
         bind_types.push(oracle_type);
     }
 
-    let mut binds = Vec::with_capacity(bind_types.len());
+    let binds_capacity = ReadBuffer::bounded_capacity(
+        bind_types.len(),
+        buf.remaining(),
+        1,
+        MAX_BINDS,
+        std::mem::size_of::<BindValue>(),
+    )
+    .map_err(|_| execute_count_error("bind capacity exceeds retained capacity"))?;
+    let mut binds = Vec::with_capacity(binds_capacity);
     let mut bind_rows: Vec<Vec<BindValue>> = Vec::new();
     if !bind_types.is_empty() {
         if !row_marker_already_read {
@@ -1464,6 +1639,20 @@ fn parse_execute_scan(payload: &[u8]) -> Result<ExecuteRequest> {
             }
         }
         if num_iters > 1 {
+            let iterations = num_iters as usize;
+            if iterations > MAX_ARRAY_ITERS {
+                return Err(execute_count_error(format!(
+                    "array iteration count {iterations} exceeds limit {MAX_ARRAY_ITERS}"
+                )));
+            }
+            let min_row_bytes = 1usize.saturating_add(bind_types.len());
+            let remaining_rows = iterations.saturating_sub(1);
+            if remaining_rows > buf.remaining() / min_row_bytes {
+                return Err(Error::BufferUnderflow {
+                    needed: remaining_rows.saturating_mul(min_row_bytes),
+                    available: buf.remaining(),
+                });
+            }
             bind_rows.push(std::mem::take(&mut binds));
             for _ in 1..num_iters {
                 match buf.read_u8() {
@@ -1471,7 +1660,15 @@ fn parse_execute_scan(payload: &[u8]) -> Result<ExecuteRequest> {
                     Ok(_) => break,
                     Err(_) => break,
                 }
-                let mut row = Vec::with_capacity(bind_types.len());
+                let row_capacity = ReadBuffer::bounded_capacity(
+                    bind_types.len(),
+                    buf.remaining(),
+                    1,
+                    MAX_BINDS,
+                    std::mem::size_of::<BindValue>(),
+                )
+                .map_err(|_| execute_count_error("bind row exceeds retained capacity"))?;
+                let mut row = Vec::with_capacity(row_capacity);
                 for &oracle_type in &bind_types {
                     match buf.read_bytes_with_length() {
                         Ok(raw) => row.push(decode_bind_value(oracle_type, raw)?),
@@ -1522,13 +1719,20 @@ pub fn parse_execute_request_oci(payload: &[u8]) -> Result<ExecuteRequest> {
         .get(end + 4..end + 8)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .unwrap_or(1);
-    if iters > 1
-        && iters <= 1_000_000
-        && let Some(rows) = oci_value_rows(payload, &req.bind_types, iters as usize)
-    {
-        req.binds = rows[0].clone();
-        req.num_iters = iters;
-        req.bind_rows = rows;
+    if iters > 1 {
+        let iterations = iters as usize;
+        if iterations > MAX_ARRAY_ITERS {
+            return Err(execute_count_error(format!(
+                "OCI array iteration count {iterations} exceeds limit {MAX_ARRAY_ITERS}"
+            )));
+        }
+        let min_row_bytes = 1usize.saturating_add(req.bind_types.len());
+        validate_declared_count(iterations, payload.len(), min_row_bytes, MAX_ARRAY_ITERS, "OCI array iteration count")?;
+        if let Some(rows) = oci_value_rows(payload, &req.bind_types, iterations) {
+            req.binds = rows[0].clone();
+            req.num_iters = iters;
+            req.bind_rows = rows;
+        }
     }
     Ok(req)
 }
@@ -1691,11 +1895,16 @@ fn parse_execute_request_oci_single(payload: &[u8]) -> Result<ExecuteRequest> {
     // `0x07` "bind row" marker followed by `[u8 length][bytes]` per value
     // (Oracle NUMBER / raw / date encodings, identical to the thin wire).
     let nbinds = count_named_binds(&sql);
+    if nbinds > MAX_BINDS {
+        return Err(execute_count_error(format!(
+            "OCI bind count {nbinds} exceeds limit {MAX_BINDS}"
+        )));
+    }
     let (bind_types, binds) = if nbinds == 0 {
         (Vec::new(), Vec::new())
     } else {
         let region = &payload[end..];
-        let (types, after_desc) = scan_oci_bind_types(region, nbinds);
+        let (types, after_desc) = scan_oci_bind_types(region, nbinds)?;
         // The bind-row marker is the first 0x07 after the descriptor block
         // (a value's own bytes can also contain 0x07, so never scan from the
         // end).
@@ -1703,7 +1912,15 @@ fn parse_execute_request_oci_single(payload: &[u8]) -> Result<ExecuteRequest> {
             .iter()
             .position(|&b| b == 0x07)
             .map(|p| after_desc + p);
-        let mut binds = Vec::with_capacity(nbinds);
+        let binds_capacity = ReadBuffer::bounded_capacity(
+            nbinds,
+            region.len(),
+            1,
+            MAX_BINDS,
+            std::mem::size_of::<BindValue>(),
+        )
+        .map_err(|_| execute_count_error("OCI bind capacity exceeds retained capacity"))?;
+        let mut binds = Vec::with_capacity(binds_capacity);
         if let Some(pos) = values_at {
             let mut p = pos + 1;
             for i in 0..nbinds {
@@ -1800,11 +2017,19 @@ fn count_named_binds(sql: &str) -> usize {
 /// Walk an OCI bind descriptor region and return the first `want` Oracle data
 /// type codes plus the offset just past the last descriptor consumed. Each
 /// descriptor starts with `[u8 dty][u8 flag][0x00][0x00]`.
-fn scan_oci_bind_types(region: &[u8], want: usize) -> (Vec<u8>, usize) {
+fn scan_oci_bind_types(region: &[u8], want: usize) -> Result<(Vec<u8>, usize)> {
     const KNOWN: [u8; 15] = [
         1, 2, 8, 9, 11, 12, 23, 96, 100, 101, 180, 181, 182, 183, 231,
     ];
-    let mut out = Vec::with_capacity(want);
+    let capacity = ReadBuffer::validated_capacity(
+        want,
+        region.len().max(want),
+        1,
+        MAX_BINDS,
+        std::mem::size_of::<u8>(),
+    )
+    .map_err(|_| execute_count_error(format!("OCI bind count {want} exceeds limit {MAX_BINDS}")))?;
+    let mut out = Vec::with_capacity(capacity);
     let mut i = 0;
     let mut last_end = 0;
     while i + 4 <= region.len() && out.len() < want {
@@ -1825,7 +2050,7 @@ fn scan_oci_bind_types(region: &[u8], want: usize) -> (Vec<u8>, usize) {
     while out.len() < want {
         out.push(1); // default: VARCHAR
     }
-    (out, last_end)
+    Ok((out, last_end))
 }
 
 /// Reconstruct an [`ExecuteRequest`] from a `REEXECUTE` (`0x04`) /
@@ -1895,13 +2120,28 @@ pub fn parse_reexecute_request_oci(
         .get(9..13)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .unwrap_or(1);
-    if iters > 1
-        && !req.bind_types.is_empty()
-        && let Some(rows) = oci_value_rows(payload, &req.bind_types, iters as usize)
-    {
-        req.binds = rows[0].clone();
-        req.num_iters = iters;
-        req.bind_rows = rows;
+    if iters > 1 {
+        let iterations = iters as usize;
+        if iterations > MAX_ARRAY_ITERS {
+            return Err(execute_count_error(format!(
+                "OCI reexecute iteration count {iterations} exceeds limit {MAX_ARRAY_ITERS}"
+            )));
+        }
+        let min_row_bytes = 1usize.saturating_add(req.bind_types.len());
+        validate_declared_count(
+            iterations,
+            payload.len(),
+            min_row_bytes,
+            MAX_ARRAY_ITERS,
+            "OCI reexecute iteration count",
+        )?;
+        if !req.bind_types.is_empty()
+            && let Some(rows) = oci_value_rows(payload, &req.bind_types, iterations)
+        {
+            req.binds = rows[0].clone();
+            req.num_iters = iters;
+            req.bind_rows = rows;
+        }
     }
     Ok(req)
 }
@@ -1910,15 +2150,29 @@ pub fn parse_reexecute_request_oci(
 /// bytes; `00` / `ff` / `fd <ind>` = NULL) ending at the end of the frame
 /// (give or take a short trailer). Tries each `0x07` from the front.
 fn oci_value_rows(payload: &[u8], types: &[u8], rows: usize) -> Option<Vec<Vec<BindValue>>> {
+    if types.len() > MAX_BINDS {
+        return None;
+    }
+    let min_row_bytes = 1usize.checked_add(types.len())?;
+    if rows > payload.len() / min_row_bytes {
+        return None;
+    }
+    let row_capacity = ReadBuffer::checked_capacity(types.len(), std::mem::size_of::<BindValue>()).ok()?;
     let decode_from = |start: usize| -> Option<Vec<Vec<BindValue>>> {
         let mut p = start;
-        let mut out = Vec::with_capacity(rows);
+        let capacity = ReadBuffer::checked_capacity(rows, std::mem::size_of::<Vec<BindValue>>()).ok()?;
+        let mut out = Vec::with_capacity(capacity);
         for _ in 0..rows {
             if payload.get(p) != Some(&0x07) {
                 return None;
             }
             p += 1;
-            let mut row = Vec::with_capacity(types.len());
+            let remaining = payload.len().saturating_sub(p);
+            if types.len() > remaining {
+                return None;
+            }
+            let capacity = row_capacity.min(remaining);
+            let mut row = Vec::with_capacity(capacity);
             for &t in types {
                 let len = *payload.get(p)? as usize;
                 p += 1;
@@ -1956,6 +2210,11 @@ pub fn parse_reexecute_request_oci_ex(
     rescan_types: bool,
 ) -> Result<ExecuteRequest> {
     let nbinds = count_named_binds(sql).max(bind_types.len());
+    if nbinds > MAX_BINDS {
+        return Err(execute_count_error(format!(
+            "OCI reexecute bind count {nbinds} exceeds limit {MAX_BINDS}"
+        )));
+    }
     if nbinds == 0 {
         return Ok(ExecuteRequest {
             sql: sql.to_string(),
@@ -1997,14 +2256,29 @@ pub fn parse_reexecute_request_oci_ex(
     let types: Vec<u8> = if (rescan_types || bind_types.len() != nbinds)
         && let Some(vr) = val_at
     {
-        let start = vr.saturating_sub(64 + 8 * nbinds);
-        let (scanned, _) = scan_oci_bind_types(&payload[start..vr], nbinds);
+        let start = vr.saturating_sub(64usize.saturating_add(8usize.saturating_mul(nbinds)));
+        let (scanned, _) = scan_oci_bind_types(&payload[start..vr], nbinds)?;
         scanned
     } else {
-        bind_types.to_vec()
+        let capacity = ReadBuffer::checked_capacity(
+            bind_types.len(),
+            std::mem::size_of::<u8>(),
+        )
+        .map_err(|_| execute_count_error("OCI bind types exceed retained capacity"))?;
+        let mut types = Vec::with_capacity(capacity);
+        types.extend_from_slice(bind_types);
+        types
     };
 
-    let mut binds = Vec::with_capacity(types.len());
+    let binds_capacity = ReadBuffer::bounded_capacity(
+        types.len(),
+        payload.len(),
+        1,
+        MAX_BINDS,
+        std::mem::size_of::<BindValue>(),
+    )
+    .map_err(|_| execute_count_error("OCI bind capacity exceeds retained capacity"))?;
+    let mut binds = Vec::with_capacity(binds_capacity);
     if let Some(pos) = val_at {
         let mut p = pos + 1;
         for &oty in &types {
@@ -2060,6 +2334,11 @@ pub fn parse_execute_values_scan(
             bind_rows: Vec::new(),
         });
     }
+    if n > MAX_BINDS {
+        return Err(execute_count_error(format!(
+            "bind type count {n} exceeds limit {MAX_BINDS}"
+        )));
+    }
     let decode_rows = |start: usize| -> Option<Vec<Vec<BindValue>>> {
         let mut buf = ReadBuffer::from_slice(&payload[start..]);
         let mut rows = Vec::new();
@@ -2067,7 +2346,15 @@ pub fn parse_execute_values_scan(
             if buf.read_u8().ok()? != 0x07 {
                 return None;
             }
-            let mut row = Vec::with_capacity(n);
+            let capacity = ReadBuffer::bounded_capacity(
+                n,
+                buf.remaining(),
+                1,
+                MAX_BINDS,
+                std::mem::size_of::<BindValue>(),
+            )
+            .ok()?;
+            let mut row = Vec::with_capacity(capacity);
             for &t in bind_types {
                 let raw = buf.read_bytes_with_length().ok()?;
                 row.push(decode_bind_value(t, raw).ok()?);
@@ -2140,8 +2427,22 @@ pub fn parse_reexecute_request(
     buf.read_u8()?; // seq
     let _cursor_id = buf.read_ub4()?;
     let prefetch = buf.read_ub4()?; // fetch / iteration row count
+    if bind_types.len() > MAX_BINDS {
+        return Err(execute_count_error(format!(
+            "reexecute bind count {} exceeds limit {MAX_BINDS}",
+            bind_types.len()
+        )));
+    }
 
-    let mut binds = Vec::with_capacity(bind_types.len());
+    let binds_capacity = ReadBuffer::bounded_capacity(
+        bind_types.len(),
+        buf.remaining(),
+        1,
+        MAX_BINDS,
+        std::mem::size_of::<BindValue>(),
+    )
+    .map_err(|_| execute_count_error("reexecute bind capacity exceeds retained capacity"))?;
+    let mut binds = Vec::with_capacity(binds_capacity);
     if !bind_types.is_empty() {
         // A short run of option fields precedes the `0x07` RowData marker; scan
         // for it rather than counting the (client-version-dependent) fields.
@@ -4666,6 +4967,231 @@ mod tests {
             let _ = parse_reexecute_request(&framed, "SELECT 1", &[2, 2, 2]);
             let _ = parse_auth_phase_one_request(body);
         }
+    }
+
+    fn thin_execute_frame(
+        sql: &str,
+        num_binds: u32,
+        bind_type: u8,
+        bind_values: &[Option<Vec<u8>>],
+        num_iters: u32,
+        rows_written: u32,
+    ) -> Vec<u8> {
+        let mut buf = crate::buffer::WriteBuffer::new();
+        buf.write_u16_be(0);
+        buf.write_u8(0x03);
+        buf.write_u8(0x5e);
+        buf.write_u8(1);
+        buf.write_ub4(0); // exec options
+        buf.write_ub4(0); // cursor id
+        buf.write_u8(1); // sql pointer
+        buf.write_ub4(sql.len() as u32);
+        buf.write_u8(0); // vector pointer
+        buf.write_ub4(13); // al8i4 length
+        buf.write_u8(0); // al8o4
+        buf.write_u8(0); // al8o4l
+        buf.write_ub4(0); // prefetch buffer
+        buf.write_ub4(10); // prefetch rows
+        buf.write_ub4(0); // max long
+        buf.write_u8(if num_binds == 0 { 0 } else { 1 }); // binds pointer
+        buf.write_ub4(num_binds);
+        for _ in 0..5 {
+            buf.write_u8(0);
+        }
+        buf.write_u8(0); // defines pointer
+        buf.write_ub4(0);
+        buf.write_ub4(0);
+        for _ in 0..3 {
+            buf.write_u8(0);
+        }
+        buf.write_ub4(0);
+        buf.write_u8(0);
+        buf.write_ub4(0);
+        buf.write_ub4(0);
+        buf.write_u8(0);
+        buf.write_ub4(0);
+        buf.write_u8(0);
+        for _ in 0..2 {
+            buf.write_ub4(0);
+            buf.write_u8(0);
+        }
+        buf.write_ub4(0);
+        buf.write_u8(0);
+        buf.write_ub4(0);
+        buf.write_bytes_with_length(Some(sql.as_bytes()));
+        for i in 0..13 {
+            buf.write_ub4(if i == 1 { num_iters } else { 0 });
+        }
+        for _value in bind_values {
+            buf.write_u8(bind_type);
+            buf.write_u8(0); // flags
+            buf.write_u8(0); // precision
+            buf.write_u8(0); // scale
+            buf.write_ub4(22); // buffer size
+            buf.write_ub4(1); // array elements
+            buf.write_ub8(0); // continuation flags
+            buf.write_ub4(0); // OID length
+            buf.write_ub2(0); // scalar version
+            buf.write_ub2(0); // charset id
+            buf.write_u8(0); // charset form
+            buf.write_ub4(0); // LOB prefetch
+            buf.write_ub4(0); // oaccolid
+        }
+        if !bind_values.is_empty() {
+            for _ in 0..rows_written {
+                buf.write_u8(0x07);
+                for value in bind_values {
+                    buf.write_bytes_with_length(value.as_deref());
+                }
+            }
+        }
+        buf.freeze().to_vec()
+    }
+
+    #[test]
+    fn execute_count_validation_bounds_allocations_before_decoding() {
+        // Positive: a strict thin Execute with one NUMBER bind parses.
+        let valid = thin_execute_frame(
+            "SELECT :1 FROM DUAL",
+            1,
+            2,
+            &[Some(vec![0xc1, 0x02])],
+            1,
+            1,
+        );
+        let parsed = parse_execute_request(&valid).expect("valid execute");
+        assert_eq!(parsed.bind_types, vec![2]);
+        assert_eq!(parsed.binds, vec![BindValue::Number("1".into())]);
+
+        // A long string bind value uses oracle-rs's unterminated long form.
+        let long = thin_execute_frame(
+            "SELECT :1 FROM DUAL",
+            1,
+            1,
+            &[Some(vec![b'x'; 300])],
+            1,
+            1,
+        );
+        let parsed = parse_execute_request(&long).expect("long bind");
+        assert!(matches!(&parsed.binds[0], BindValue::String(s) if s.len() == 300));
+
+        // Malformed declared bind counts are rejected before any capacity is
+        // reserved: over the Oracle limit, then within the limit but larger
+        // than the frame can carry.
+        let huge = thin_execute_frame("SELECT 1 FROM DUAL", u32::MAX, 2, &[], 1, 0);
+        let error = parse_execute_request(&huge).unwrap_err().to_string();
+        assert!(error.contains("execute count"), "{error}");
+        let impossible = thin_execute_frame("SELECT 1 FROM DUAL", 1000, 2, &[], 1, 0);
+        assert!(parse_execute_request(&impossible).is_err());
+
+        // Declared bind count without descriptors cannot look like a
+        // successful no-bind statement.
+        let missing = thin_execute_frame("SELECT 1 FROM DUAL", 1, 2, &[], 1, 0);
+        assert!(parse_execute_request(&missing).is_err());
+
+        // Malformed batch counts are bounded against bytes and protocol cap.
+        let huge_iters = thin_execute_frame(
+            "SELECT :1 FROM DUAL",
+            1,
+            2,
+            &[Some(vec![0xc1, 0x02])],
+            u32::MAX,
+            1,
+        );
+        let error = parse_execute_request(&huge_iters).unwrap_err().to_string();
+        assert!(error.contains("execute count"), "{error}");
+        let impossible_iters = thin_execute_frame(
+            "SELECT :1 FROM DUAL",
+            1,
+            2,
+            &[Some(vec![0xc1, 0x02])],
+            1000,
+            1,
+        );
+        assert!(parse_execute_request(&impossible_iters).is_err());
+    }
+
+    #[test]
+    fn auth_parameter_count_is_bounded_before_allocation() {
+        let mut buf = crate::buffer::WriteBuffer::new();
+        buf.write_u16_be(0);
+        buf.write_u8(3);
+        buf.write_u8(0x76);
+        buf.write_u8(1);
+        buf.write_u8(0); // 23ai token byte
+        buf.write_u8(1); // user pointer
+        buf.write_ub4(0); // user len
+        buf.write_ub4(0); // auth mode
+        buf.write_u8(0); // list pointer
+        buf.write_ub4(u32::MAX); // pair count
+        buf.write_u8(0);
+        buf.write_u8(0);
+        let payload = buf.freeze();
+        let error = parse_auth_phase_one_request(&payload)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("auth parameter count"), "{error}");
+
+        // A normal empty pair list still parses.
+        let mut ok = crate::buffer::WriteBuffer::new();
+        ok.write_u16_be(0);
+        ok.write_u8(3);
+        ok.write_u8(0x76);
+        ok.write_u8(1);
+        ok.write_u8(0);
+        ok.write_u8(1);
+        ok.write_ub4(0);
+        ok.write_ub4(0);
+        ok.write_u8(0);
+        ok.write_ub4(0);
+        ok.write_u8(0);
+        ok.write_u8(0);
+        assert_eq!(
+            parse_auth_phase_one_request(&ok.freeze()).unwrap(),
+            (String::new(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn oci_array_iterations_are_bounded_before_allocation() {
+        // The captured OCI SELECT :1 FROM DUAL frame (see
+        // oci_execute_parses_raw_bind_select) with its iteration word made
+        // hostile.
+        let mut payload = hex_to_vec(
+            "0000035e066980000000000000feffffffffffffff13000000feffffffffffffff0d000000fefffffffffffffffeffffffffffffff000000000200000000000000feffffffffffffff010000000000000000000000feffffffffffffff0000000000000000fefffffffffffffffefffffffffffffffeffffffffffffff0000000000000000fefffffffffffffffeffffffffffffff000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000feffffffffffffff0d000000feffffffffffffff0000000000000000000000001353454c454354203a312046524f4d204455414c01000000000000000000000000000000000000000000000000000000010000000000000000800000000000000000000000000000170700000400000000000000011000000000000000000000000000000000000704000102ff",
+        );
+        let end = payload
+            .windows(b"SELECT :1 FROM DUAL".len())
+            .rposition(|w| w == b"SELECT :1 FROM DUAL")
+            .unwrap()
+            + b"SELECT :1 FROM DUAL".len();
+        payload[end + 4..end + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let error = super::parse_execute_request_oci(&payload)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("execute count"), "{error}");
+
+        let mut reexecute = vec![0, 0, 0x03, 0x04, 0];
+        reexecute.extend_from_slice(&0u32.to_le_bytes());
+        reexecute.extend_from_slice(&u32::MAX.to_le_bytes());
+        let error = super::parse_reexecute_request_oci(
+            &reexecute,
+            "SELECT :1 FROM DUAL",
+            &[2],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("execute count"), "{error}");
+
+        // Positive: a re-execute with one iteration still reconstructs.
+        reexecute[9..13].copy_from_slice(&1u32.to_le_bytes());
+        let ok = super::parse_reexecute_request_oci(
+            &reexecute,
+            "SELECT :1 FROM DUAL",
+            &[2],
+        )
+        .expect("scalar reexecute");
+        assert_eq!(ok.sql, "SELECT :1 FROM DUAL");
     }
 
     #[test]

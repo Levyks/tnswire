@@ -7,6 +7,11 @@ pub const ESCAPE_CHAR: u8 = 253;
 pub const LONG_INDICATOR: u8 = 254;
 pub const NULL_INDICATOR: u8 = 255;
 
+/// Hard ceiling for memory reserved from an untrusted client count.
+/// Mirrors the maximum TNS packet size; decoded structures may expand
+/// relative to their wire bytes, but never past this checked reservation.
+const MAX_RETAINED_ALLOCATION: usize = 64 * 1024 * 1024;
+
 #[derive(Debug)]
 pub struct ReadBuffer {
     data: Bytes,
@@ -14,6 +19,64 @@ pub struct ReadBuffer {
 }
 
 impl ReadBuffer {
+    /// Validate a client-declared item count before reserving a container.
+    /// Rejects counts above the protocol limit, counts that cannot fit in the
+    /// available bytes at `min_bytes_per_item`, and capacities whose
+    /// `item_size` product overflows or exceeds the retained ceiling.
+    pub fn validated_capacity(
+        declared: usize,
+        available: usize,
+        min_bytes_per_item: usize,
+        max_items: usize,
+        item_size: usize,
+    ) -> Result<usize> {
+        if declared > max_items {
+            return Err(Error::Protocol(format!(
+                "declared count {declared} exceeds limit {max_items}"
+            )));
+        }
+        if min_bytes_per_item > 0 && declared > available / min_bytes_per_item {
+            return Err(Error::Protocol(format!(
+                "declared count {declared} exceeds available {available} bytes"
+            )));
+        }
+        Self::checked_capacity(declared, item_size)
+    }
+
+    /// Reserve capacity for counts derived from actual input bytes (duplicate
+    /// placeholders, tolerant short rows): never more items than `available`
+    /// can encode. Protocol limits and retained-byte arithmetic stay checked.
+    pub fn bounded_capacity(
+        declared: usize,
+        available: usize,
+        min_bytes_per_item: usize,
+        max_items: usize,
+        item_size: usize,
+    ) -> Result<usize> {
+        if declared > max_items {
+            return Err(Error::Protocol(format!(
+                "declared count {declared} exceeds limit {max_items}"
+            )));
+        }
+        let by_bytes = if min_bytes_per_item == 0 {
+            declared
+        } else {
+            available / min_bytes_per_item
+        };
+        Self::checked_capacity(declared.min(by_bytes), item_size)
+    }
+
+    pub fn checked_capacity(count: usize, item_size: usize) -> Result<usize> {
+        let bytes = count
+            .checked_mul(item_size)
+            .ok_or_else(|| Error::Protocol("declared count overflows capacity".into()))?;
+        if bytes > MAX_RETAINED_ALLOCATION {
+            return Err(Error::Protocol(format!(
+                "declared count {count} exceeds retained capacity {MAX_RETAINED_ALLOCATION}"
+            )));
+        }
+        Ok(count)
+    }
     pub fn new(data: Bytes) -> Self {
         Self { data, pos: 0 }
     }
@@ -183,12 +246,17 @@ impl ReadBuffer {
         }
         if len == LONG_INDICATOR {
             let mut result = Vec::new();
+            let mut complete_chunk = false;
             loop {
                 // oracle-rs 0.1.7 writes one length-prefixed long chunk
                 // without the terminating zero-length chunk. Accept the end
-                // of the frame after a complete chunk as the terminator too.
+                // of the frame after a complete chunk as the terminator too;
+                // a bare indicator or truncated chunk stays an underflow.
                 if self.remaining() == 0 {
-                    break;
+                    if complete_chunk {
+                        break;
+                    }
+                    self.ensure_remaining(1)?;
                 }
                 let chunk_len = self.read_ub4()? as usize;
                 if chunk_len == 0 {
@@ -196,6 +264,7 @@ impl ReadBuffer {
                 }
                 let chunk = self.read_bytes_vec(chunk_len)?;
                 result.extend(chunk);
+                complete_chunk = true;
             }
             return Ok(Some(result));
         }
@@ -445,5 +514,74 @@ impl WriteBuffer {
 impl Default for WriteBuffer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_length_accepts_terminated_and_unterminated_chunks() {
+        let payload = vec![b'x'; 300];
+
+        let mut terminated = WriteBuffer::new();
+        terminated.write_bytes_with_length(Some(&payload));
+        let bytes = terminated.freeze();
+        assert_eq!(bytes[0], LONG_INDICATOR);
+        assert_eq!(bytes[bytes.len() - 1], 0);
+        assert_eq!(
+            ReadBuffer::from_slice(&bytes)
+                .read_bytes_with_length()
+                .unwrap(),
+            Some(payload.clone())
+        );
+
+        // oracle-rs 0.1.7 bind-value writer omits the ending ub4(0).
+        let mut unterminated = WriteBuffer::new();
+        unterminated.write_u8(LONG_INDICATOR);
+        unterminated.write_ub4(payload.len() as u32);
+        unterminated.write_bytes(&payload);
+        let bytes = unterminated.freeze();
+        assert_eq!(
+            ReadBuffer::from_slice(&bytes)
+                .read_bytes_with_length()
+                .unwrap(),
+            Some(payload)
+        );
+    }
+
+    #[test]
+    fn long_length_rejects_bare_indicator_and_truncated_chunk() {
+        assert!(matches!(
+            ReadBuffer::from_slice(&[LONG_INDICATOR]).read_bytes_with_length(),
+            Err(Error::BufferUnderflow { .. })
+        ));
+        // Chunk declares 10 bytes but only 3 follow.
+        let mut truncated = WriteBuffer::new();
+        truncated.write_u8(LONG_INDICATOR);
+        truncated.write_ub4(10);
+        truncated.write_bytes(b"abc");
+        let bytes = truncated.freeze();
+        assert!(matches!(
+            ReadBuffer::from_slice(&bytes).read_bytes_with_length(),
+            Err(Error::BufferUnderflow { .. })
+        ));
+    }
+
+    #[test]
+    fn declared_counts_are_bounded_before_allocation() {
+        assert_eq!(
+            ReadBuffer::validated_capacity(2, 100, 4, 16, 8).unwrap(),
+            2
+        );
+        assert!(ReadBuffer::validated_capacity(17, 1000, 1, 16, 1).is_err());
+        assert!(ReadBuffer::validated_capacity(10, 20, 4, 16, 1).is_err());
+        assert!(ReadBuffer::validated_capacity(usize::MAX, usize::MAX, 1, usize::MAX, 1).is_err());
+        assert!(ReadBuffer::checked_capacity(usize::MAX, 2).is_err());
+        assert_eq!(
+            ReadBuffer::bounded_capacity(1000, 12, 4, 65_535, 1).unwrap(),
+            3
+        );
     }
 }
