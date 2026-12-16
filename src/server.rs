@@ -2290,6 +2290,12 @@ async fn handle_connection<R: AsyncRuntime>(
                                 // many from the Execute reply and pulls the
                                 // rest with Fetch.
                                 2
+                            } else if !response_completion {
+                                // oracle-rs has no continuation flag and sends
+                                // a prefetch of 1 for statements its classifier
+                                // does not recognize as queries; deliver the
+                                // first batch at its normal query prefetch.
+                                execute.prefetch.max(100) as usize
                             } else if execute.prefetch == 0 {
                                 100
                             } else {
