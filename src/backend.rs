@@ -163,7 +163,9 @@ impl DescribeCaps {
             // oracle-rs) decode type 101 BINARY_DOUBLE; oracle-rs omits the
             // response-completion capability but still supports it.
             native_binary_floats: !newer_describe_framing && !oci_dialect,
-            native_intervals: thin_strict,
+            // Compact-describe thin clients (python-oracledb thin and
+            // oracle-rs) decode the native interval types 182/183.
+            native_intervals: !newer_describe_framing && !oci_dialect,
             native_timestamps: true,
             oci: oci_dialect,
             timestamp_scale_zero: false,
