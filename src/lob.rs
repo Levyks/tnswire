@@ -319,8 +319,11 @@ pub fn build_rows_response(
         buf.write_u8(wire::TTC_MSG_END_OF_RESPONSE);
     } else {
         match reply {
+            // A define re-execute from oracle-rs (which negotiates no
+            // response completion) reads the lenient end-of-call layout with
+            // the 20c fields, like every other query response to it.
             RowsReply::Define => {
-                wire::write_end_of_call_ext(&mut buf, code, message, counted, has_more, true, 0)
+                wire::write_end_of_call(&mut buf, code, message, counted, has_more, 0)
             }
             RowsReply::Fetch => {
                 wire::write_fetch_end_of_call(&mut buf, code, message, counted, has_more)

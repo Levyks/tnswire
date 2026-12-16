@@ -3856,7 +3856,7 @@ pub fn build_error_response_at(
     buf.freeze()
 }
 
-fn write_end_of_call(
+pub(crate) fn write_end_of_call(
     buf: &mut WriteBuffer,
     error_code: u32,
     message: Option<&str>,

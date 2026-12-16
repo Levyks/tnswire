@@ -184,6 +184,12 @@ impl ReadBuffer {
         if len == LONG_INDICATOR {
             let mut result = Vec::new();
             loop {
+                // oracle-rs 0.1.7 writes one length-prefixed long chunk
+                // without the terminating zero-length chunk. Accept the end
+                // of the frame after a complete chunk as the terminator too.
+                if self.remaining() == 0 {
+                    break;
+                }
                 let chunk_len = self.read_ub4()? as usize;
                 if chunk_len == 0 {
                     break;
