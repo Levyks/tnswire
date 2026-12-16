@@ -95,10 +95,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TnsInner<S> {
         }
     }
 
-    async fn io_write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+    async fn io_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Plain(s) => s.write_all(buf).await,
-            Self::Tls(s) => (**s).write_all(buf).await,
+            Self::Plain(s) => s.write(buf).await,
+            Self::Tls(s) => (**s).write(buf).await,
         }
     }
 
@@ -138,6 +138,7 @@ pub struct TnsStream<R: AsyncRuntime> {
     runtime: R,
     mode: SduMode,
     idle_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
     /// OCI thick clients frame their Fetch request with the full declared
     /// length and little-endian fixed fields, so the oracle-rs frame-completion
     /// fixup below must be skipped for them.
@@ -179,6 +180,7 @@ impl<R: AsyncRuntime> TnsStream<R> {
             runtime,
             mode: SduMode::Small,
             idle_timeout: None,
+            write_timeout: None,
             oci_client: false,
             incoming: BytesMut::new(),
             scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
@@ -199,6 +201,7 @@ impl<R: AsyncRuntime> TnsStream<R> {
             runtime,
             mode: SduMode::Small,
             idle_timeout: None,
+            write_timeout: None,
             oci_client: false,
             incoming: BytesMut::new(),
             scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
@@ -231,6 +234,46 @@ impl<R: AsyncRuntime> TnsStream<R> {
     /// clients remain connected while abandoned sessions are eventually reaped.
     pub fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
         self.idle_timeout = idle_timeout;
+    }
+
+    /// Limit how long one socket write or flush may make no progress, so a
+    /// peer that stops reading cannot hold the connection. A write that fails
+    /// this way may have sent part of a packet: the connection is unusable.
+    pub fn set_write_timeout(&mut self, write_timeout: Option<Duration>) {
+        self.write_timeout = write_timeout;
+    }
+
+    /// Write all of `buf` and flush, restarting the write deadline after every
+    /// accepted byte so a slow but live reader is never cut off.
+    async fn send(&mut self, mut buf: &[u8]) -> std::io::Result<()> {
+        let timeout = self.write_timeout;
+        let runtime = self.runtime.clone();
+        let stalled = || {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "TNS peer stopped reading within the write timeout",
+            )
+        };
+        while !buf.is_empty() {
+            let write = self.inner.io_write(buf);
+            let written = match timeout {
+                Some(limit) => timeout_with(&runtime, limit, write)
+                    .await
+                    .map_err(|()| stalled())??,
+                None => write.await?,
+            };
+            if written == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            buf = &buf[written..];
+        }
+        let flush = self.inner.io_flush();
+        match timeout {
+            Some(limit) => timeout_with(&runtime, limit, flush)
+                .await
+                .map_err(|()| stalled())?,
+            None => flush.await,
+        }
     }
 
     /// Set the absolute pre-login deadline enforced on socket reads (W1.1).
@@ -459,8 +502,7 @@ impl<R: AsyncRuntime> TnsStream<R> {
         let b = &self.incoming;
         if looks_like_tls_client_hello(b[..6].try_into().expect("six bytes")) {
             let alert = [0x15u8, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
-            let _ = self.inner.io_write_all(&alert).await;
-            let _ = self.inner.io_flush().await;
+            let _ = self.send(&alert).await;
             return Ok(true);
         }
         Ok(false)
@@ -529,8 +571,7 @@ impl<R: AsyncRuntime> TnsStream<R> {
                 buf.extend_from_slice(&body[off..end]);
                 off = end;
             }
-            self.inner.io_write_all(&buf).await?;
-            self.inner.io_flush().await?;
+            self.send(&buf).await?;
             return Ok(());
         }
         self.emit_one_packet(packet_type, flags, payload).await
@@ -582,8 +623,7 @@ impl<R: AsyncRuntime> TnsStream<R> {
                 hex_dump(payload)
             );
         }
-        self.inner.io_write_all(&buf).await?;
-        self.inner.io_flush().await?;
+        self.send(&buf).await?;
         Ok(())
     }
 
@@ -808,6 +848,10 @@ mod tests {
     use super::TnsStream;
     use super::{SduMode, packet_length};
     #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    use futures_io::{AsyncRead, AsyncWrite};
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    use std::pin::Pin;
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
     use crate::error::Error;
     #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
     use crate::runtime::{AsyncRuntime, AsyncTcpListener};
@@ -907,6 +951,60 @@ mod tests {
             assert_eq!(packet.payload.len(), super::ADVERTISED_SDU - 8 + 3);
             assert_eq!(&packet.payload[packet.payload.len() - 3..], b"abc");
             client.await.unwrap();
+        });
+    }
+
+    /// A peer that never accepts another byte.
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    struct Stalled;
+
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    impl AsyncRead for Stalled {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    impl AsyncWrite for Stalled {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    #[test]
+    fn a_peer_that_stops_reading_times_the_write_out() {
+        block_on_test(async {
+            #[cfg(feature = "runtime-tokio")]
+            let rt = crate::runtime::TokioRuntime;
+            #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
+            let rt = crate::runtime::SmolRuntime;
+
+            let mut tns = TnsStream::new_tls(Stalled, rt);
+            tns.set_write_timeout(Some(Duration::from_millis(10)));
+            let error = tns.write_marker(1).await.unwrap_err();
+            assert!(matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut));
         });
     }
 

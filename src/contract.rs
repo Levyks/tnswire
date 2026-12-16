@@ -49,14 +49,16 @@ impl CancelToken {
     /// Cancel the in-flight generation. A generation not yet armed is never
     /// affected; cancelling twice is a no-op.
     pub fn cancel(&self) {
+        // Generation zero means nothing is armed, and marks nothing.
         let generation = self.generation.load(Ordering::SeqCst);
-        self.cancelled.store(generation, Ordering::SeqCst);
+        self.cancelled.fetch_max(generation, Ordering::SeqCst);
         self.notify.notify(usize::MAX);
     }
 
     /// Is the current generation cancelled?
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst) >= self.generation.load(Ordering::SeqCst)
+        let cancelled = self.cancelled.load(Ordering::SeqCst);
+        cancelled != 0 && cancelled >= self.generation.load(Ordering::SeqCst)
     }
 
     /// Wait until cancellation is signalled. Returns immediately if the
@@ -255,7 +257,9 @@ mod tests {
     #[test]
     fn cancel_before_any_arm_is_a_noop_for_future_requests() {
         let token = CancelToken::new();
+        assert!(!token.is_cancelled(), "a fresh token is not cancelled");
         token.cancel(); // break between statements
+        assert!(!token.is_cancelled());
         token.arm();
         assert!(
             !token.is_cancelled(),

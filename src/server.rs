@@ -226,6 +226,9 @@ pub struct ServerConfig {
     /// Maximum time a connected client may remain silent while the server is
     /// reading a TNS frame. `None` disables application-level idle reaping.
     pub idle_timeout: Option<Duration>,
+    /// Maximum time one socket write may make no progress before the session
+    /// ends. `None` disables the bound.
+    pub write_timeout: Option<Duration>,
     /// How long the convenience [`Server::run`] wrapper waits for in-flight
     /// sessions after a shutdown signal before aborting them. Embedded hosts
     /// pass their own grace to [`ServerHandle::shutdown`].
@@ -324,6 +327,7 @@ impl Default for ServerConfig {
             // until a real credential source is configured.
             credentials: Arc::new(crate::credentials::Credentials::default()),
             idle_timeout: Some(Duration::from_secs(15 * 60)),
+            write_timeout: Some(Duration::from_secs(30)),
             shutdown_grace: Duration::from_secs(30),
             oracle_version: OracleVersion::default(),
             db_unique_name: "TNSWIRE".to_string(),
@@ -892,6 +896,7 @@ async fn run_connection<R: AsyncRuntime>(
     // `refuse_tls_client_hello`); the handshake budget bounds the wait.
     plain.set_deadline(Some(Instant::now() + config.handshake_timeout));
     plain.set_idle_timeout(config.idle_timeout);
+    plain.set_write_timeout(config.write_timeout);
     if plain.refuse_tls_client_hello().await? {
         warn!(
             session_id,
@@ -1072,6 +1077,7 @@ async fn handle_connection<R: AsyncRuntime>(
     factory: Arc<dyn OracleBackendFactory>,
 ) -> Result<()> {
     tns.set_idle_timeout(config.idle_timeout);
+    tns.set_write_timeout(config.write_timeout);
     // Lifecycle hooks exist for the whole connection — Accept/Close pairing is
     // exact even when the client never completes login.
     let hooks = HookState {
