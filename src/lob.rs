@@ -238,6 +238,7 @@ pub fn parse_define_request(payload: &[u8]) -> Option<DefineRequest> {
             MIN_DEFINE_BYTES,
             crate::wire::MAX_BINDS,
             std::mem::size_of::<u8>(),
+            "LOB define column count",
         )
         .ok()
         else {

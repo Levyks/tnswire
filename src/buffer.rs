@@ -22,25 +22,35 @@ impl ReadBuffer {
     /// Validate a client-declared item count before reserving a container.
     /// Rejects counts above the protocol limit, counts that cannot fit in the
     /// available bytes at `min_bytes_per_item`, and capacities whose
-    /// `item_size` product overflows or exceeds the retained ceiling.
+    /// `item_size` product overflows or exceeds the retained ceiling.  Invalid
+    /// counts are a typed `InvalidCount`, distinct from `BufferUnderflow`
+    /// (which means the frame is merely incomplete).
     pub fn validated_capacity(
         declared: usize,
         available: usize,
         min_bytes_per_item: usize,
         max_items: usize,
         item_size: usize,
+        what: &'static str,
     ) -> Result<usize> {
         if declared > max_items {
-            return Err(Error::Protocol(format!(
-                "declared count {declared} exceeds limit {max_items}"
-            )));
+            return Err(Error::InvalidCount {
+                what,
+                declared: declared as u64,
+                limit: max_items as u64,
+            });
         }
-        if min_bytes_per_item > 0 && declared > available / min_bytes_per_item {
-            return Err(Error::Protocol(format!(
-                "declared count {declared} exceeds available {available} bytes"
-            )));
+        if min_bytes_per_item > 0 {
+            let max_by_bytes = available / min_bytes_per_item;
+            if declared > max_by_bytes {
+                return Err(Error::InvalidCount {
+                    what,
+                    declared: declared as u64,
+                    limit: max_by_bytes as u64,
+                });
+            }
         }
-        Self::checked_capacity(declared, item_size)
+        Self::checked_capacity(declared, item_size, what)
     }
 
     /// Reserve capacity for counts derived from actual input bytes (duplicate
@@ -52,28 +62,37 @@ impl ReadBuffer {
         min_bytes_per_item: usize,
         max_items: usize,
         item_size: usize,
+        what: &'static str,
     ) -> Result<usize> {
         if declared > max_items {
-            return Err(Error::Protocol(format!(
-                "declared count {declared} exceeds limit {max_items}"
-            )));
+            return Err(Error::InvalidCount {
+                what,
+                declared: declared as u64,
+                limit: max_items as u64,
+            });
         }
         let by_bytes = if min_bytes_per_item == 0 {
             declared
         } else {
             available / min_bytes_per_item
         };
-        Self::checked_capacity(declared.min(by_bytes), item_size)
+        Self::checked_capacity(declared.min(by_bytes), item_size, what)
     }
 
-    pub fn checked_capacity(count: usize, item_size: usize) -> Result<usize> {
+    pub fn checked_capacity(count: usize, item_size: usize, what: &'static str) -> Result<usize> {
         let bytes = count
             .checked_mul(item_size)
-            .ok_or_else(|| Error::Protocol("declared count overflows capacity".into()))?;
+            .ok_or(Error::InvalidCount {
+                what,
+                declared: count as u64,
+                limit: (MAX_RETAINED_ALLOCATION / item_size.max(1)) as u64,
+            })?;
         if bytes > MAX_RETAINED_ALLOCATION {
-            return Err(Error::Protocol(format!(
-                "declared count {count} exceeds retained capacity {MAX_RETAINED_ALLOCATION}"
-            )));
+            return Err(Error::InvalidCount {
+                what,
+                declared: count as u64,
+                limit: (MAX_RETAINED_ALLOCATION / item_size.max(1)) as u64,
+            });
         }
         Ok(count)
     }
@@ -572,15 +591,27 @@ mod tests {
     #[test]
     fn declared_counts_are_bounded_before_allocation() {
         assert_eq!(
-            ReadBuffer::validated_capacity(2, 100, 4, 16, 8).unwrap(),
+            ReadBuffer::validated_capacity(2, 100, 4, 16, 8, "test").unwrap(),
             2
         );
-        assert!(ReadBuffer::validated_capacity(17, 1000, 1, 16, 1).is_err());
-        assert!(ReadBuffer::validated_capacity(10, 20, 4, 16, 1).is_err());
-        assert!(ReadBuffer::validated_capacity(usize::MAX, usize::MAX, 1, usize::MAX, 1).is_err());
-        assert!(ReadBuffer::checked_capacity(usize::MAX, 2).is_err());
+        assert!(matches!(
+            ReadBuffer::validated_capacity(17, 1000, 1, 16, 1, "test"),
+            Err(Error::InvalidCount { .. })
+        ));
+        assert!(matches!(
+            ReadBuffer::validated_capacity(10, 20, 4, 16, 1, "test"),
+            Err(Error::InvalidCount { .. })
+        ));
+        assert!(matches!(
+            ReadBuffer::validated_capacity(usize::MAX, usize::MAX, 1, usize::MAX, 1, "test"),
+            Err(Error::InvalidCount { .. })
+        ));
+        assert!(matches!(
+            ReadBuffer::checked_capacity(usize::MAX, 2, "test"),
+            Err(Error::InvalidCount { .. })
+        ));
         assert_eq!(
-            ReadBuffer::bounded_capacity(1000, 12, 4, 65_535, 1).unwrap(),
+            ReadBuffer::bounded_capacity(1000, 12, 4, 65_535, 1, "test").unwrap(),
             3
         );
     }

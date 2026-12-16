@@ -20,6 +20,15 @@ pub enum Error {
         needed: usize,
         available: usize,
     },
+    /// A wire-declared count is malformed (over the protocol bound or larger
+    /// than the available bytes/checked retained capacity can represent).
+    /// Distinct from `BufferUnderflow`, which marks an incomplete frame that
+    /// may still be completed by a continuation fragment.
+    InvalidCount {
+        what: &'static str,
+        declared: u64,
+        limit: u64,
+    },
     InvalidLengthIndicator(u8),
     InvalidPacketType(u8),
     InvalidMessageType(u8),
@@ -81,6 +90,14 @@ impl fmt::Display for Error {
             Error::BufferOverflow { needed, available } => {
                 write!(f, "buffer overflow: needed {needed}, available {available}")
             }
+            Error::InvalidCount {
+                what,
+                declared,
+                limit,
+            } => write!(
+                f,
+                "invalid count for {what}: declared {declared}, limit {limit}"
+            ),
             Error::InvalidLengthIndicator(b) => write!(f, "invalid length indicator {b}"),
             Error::InvalidPacketType(b) => write!(f, "invalid packet type {b}"),
             Error::InvalidMessageType(b) => write!(f, "invalid message type {b}"),
