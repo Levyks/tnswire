@@ -159,7 +159,10 @@ impl DescribeCaps {
             // ojdbc and ODP.NET both need compact sb1 scale on the jdbc
             // describe path. Both get real NUMBER(p,s) / TIMESTAMP scale.
             report_number_scale: true,
-            native_binary_floats: thin_strict,
+            // Compact-describe thin clients (python-oracledb thin and
+            // oracle-rs) decode type 101 BINARY_DOUBLE; oracle-rs omits the
+            // response-completion capability but still supports it.
+            native_binary_floats: !newer_describe_framing && !oci_dialect,
             native_intervals: thin_strict,
             native_timestamps: true,
             oci: oci_dialect,
