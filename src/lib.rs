@@ -100,6 +100,7 @@ pub mod credentials;
 pub mod encode;
 pub mod error;
 pub mod events;
+pub mod lob;
 pub mod profile;
 pub mod runtime;
 pub mod server;

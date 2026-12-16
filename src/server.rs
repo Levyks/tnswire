@@ -402,6 +402,8 @@ struct CursorEntry {
     /// no-SQL `0x5E` naming its id is the driver's refcursor *fetch* —
     /// serve rows from the live cursor instead of resolving a statement.
     refcursor: bool,
+    /// LOB columns the client defined as inline `LONG`.
+    lob_inline: Vec<bool>,
 }
 
 /// The TNS/TTI wire server. Accepts Oracle client connections, runs the TNS
@@ -1617,6 +1619,14 @@ async fn handle_connection<R: AsyncRuntime>(
     // JDBC/ODP.NET statement-cache re-execute can name a cursor that still
     // holds SQL (and, while fetching, a streamed result).
     let mut cursors: std::collections::HashMap<u16, CursorEntry> = std::collections::HashMap::new();
+    // Values behind the LOB locators handed to this client. Sized so one
+    // row batch never evicts its own values.
+    let mut lobs = crate::lob::LobStore::new(
+        config
+            .max_pending_output_bytes
+            .saturating_mul(2)
+            .max(64 * 1024 * 1024),
+    );
     // The Oracle SQL text + bind datatype list of the statement last prepared on
     // this session's cursor. `REEXECUTE` / `REEXECUTE_AND_FETCH` re-run it
     // without re-sending either, so the server has to remember them.
@@ -1748,6 +1758,38 @@ async fn handle_connection<R: AsyncRuntime>(
                     // from both ojdbc thin and python-oracledb against real
                     // Oracle): pull the next batch from that cursor and answer
                     // with row-header + rows, exactly like a fetch continuation.
+                    // A define re-execute of a cursor with LOB columns: the
+                    // client now says how it wants them and takes rows.
+                    if func_code == 0x5E
+                        && !oci_dialect
+                        && !newer_describe_framing
+                        && let Some(define) = crate::lob::parse_define_request(&payload)
+                        && let Some(entry) = cursors.get_mut(&define.cursor_id)
+                        && crate::lob::has_lob_columns(entry.cursor.columns())
+                    {
+                        entry.lob_inline = define.inline_columns();
+                        let batch = match define.prefetch {
+                            0 => 100,
+                            rows => (rows as usize).min(50_000),
+                        };
+                        let more = serve_lob_batch(
+                            &mut tns,
+                            session.as_ref(),
+                            &hooks,
+                            entry,
+                            &mut lobs,
+                            batch,
+                            config.max_pending_output_bytes,
+                            response_completion,
+                            crate::lob::RowsReply::Define,
+                            req_seq,
+                        )
+                        .await?;
+                        if !more && let Some(mut done) = cursors.remove(&define.cursor_id) {
+                            done.cursor.finish().await;
+                        }
+                        continue;
+                    }
                     if func_code == 0x5E && wire::execute_frame_has_no_sql(&payload) {
                         let refetch = wire::parse_execute_cursor_id(&payload)
                             .filter(|id| cursors.get(id).is_some_and(|e| e.refcursor));
@@ -2191,6 +2233,48 @@ async fn handle_connection<R: AsyncRuntime>(
                                 .await?;
                                 continue;
                             }
+                            // A LOB result answers with its describe alone:
+                            // thin clients either redefine the columns (and
+                            // would discard rows sent now) or fetch next.
+                            if crate::lob::has_lob_columns(cur.columns()) {
+                                if oci_dialect || newer_describe_framing {
+                                    cur.finish().await;
+                                    write_error_response(
+                                        &mut tns,
+                                        &hooks,
+                                        oci_dialect,
+                                        response_completion,
+                                        newer_describe_framing,
+                                        22275,
+                                        "LOB locators are not supported for this driver",
+                                        0,
+                                        req_seq,
+                                    )
+                                    .await?;
+                                    continue;
+                                }
+                                let response = wire::build_query_response_ex(
+                                    cur.columns(),
+                                    &[],
+                                    cursor_id,
+                                    true,
+                                    response_completion,
+                                    newer_describe_framing,
+                                    req_seq,
+                                    na_without_version_list,
+                                );
+                                tns.write_packet(PacketType::Data, &response).await?;
+                                cursors.insert(
+                                    cursor_id,
+                                    CursorEntry {
+                                        cursor: cur,
+                                        statement_seq,
+                                        refcursor: false,
+                                        lob_inline: Vec::new(),
+                                    },
+                                );
+                                continue;
+                            }
                             // Rows are pulled from the backend incrementally
                             // and delivered via Execute + client-driven Fetch.
                             // The first batch honors the client's
@@ -2278,6 +2362,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                                 cursor: cur,
                                                 statement_seq,
                                                 refcursor: false,
+                                                lob_inline: Vec::new(),
                                             },
                                         );
                                     } else {
@@ -2430,6 +2515,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                         cursor: BufferedCursor::new(cur),
                                         statement_seq,
                                         refcursor: true,
+                                        lob_inline: Vec::new(),
                                     },
                                 );
                             }
@@ -2478,6 +2564,24 @@ async fn handle_connection<R: AsyncRuntime>(
                         (req_rows.clamp(1, 50_000)) as usize
                     };
                     match cursors.get_mut(&fetch_cid) {
+                        Some(entry) if crate::lob::has_lob_columns(entry.cursor.columns()) => {
+                            let more = serve_lob_batch(
+                                &mut tns,
+                                session.as_ref(),
+                                &hooks,
+                                entry,
+                                &mut lobs,
+                                batch,
+                                config.max_pending_output_bytes,
+                                response_completion,
+                                crate::lob::RowsReply::Fetch,
+                                req_seq,
+                            )
+                            .await?;
+                            if !more && let Some(mut done) = cursors.remove(&fetch_cid) {
+                                done.cursor.finish().await;
+                            }
+                        }
                         Some(entry) => {
                             let fetch_statement = entry.statement_seq;
                             let cur = &mut entry.cursor;
@@ -2663,6 +2767,32 @@ async fn handle_connection<R: AsyncRuntime>(
                             .await?;
                         }
                     }
+                } else if msg_type == 0x03
+                    && func_code == crate::lob::LOB_FUNCTION
+                    && !oci_dialect
+                    && !newer_describe_framing
+                {
+                    let answered = crate::lob::parse_lob_request(&payload).and_then(|request| {
+                        crate::lob::answer_lob_request(&request, &lobs, response_completion)
+                    });
+                    match answered {
+                        Ok(response) => tns.write_packet(PacketType::Data, &response).await?,
+                        Err(e) => {
+                            let (code, message, error_pos) = oracle_error_for_pos(&e);
+                            write_error_response(
+                                &mut tns,
+                                &hooks,
+                                oci_dialect,
+                                response_completion,
+                                newer_describe_framing,
+                                code,
+                                &message,
+                                error_pos,
+                                req_seq,
+                            )
+                            .await?;
+                        }
+                    }
                 } else if msg_type == 0x03 && func_code == 0x3b {
                     // OVERSION (func 59): ojdbc thin asks for the server banner
                     // and packed release number during getMetaData(); OCI issues
@@ -2766,6 +2896,68 @@ async fn handle_connection<R: AsyncRuntime>(
     }
 
     Ok(())
+}
+
+/// Pull one batch from a LOB cursor and send it, locators in place of LOB
+/// content. Returns whether the cursor stays open.
+#[allow(clippy::too_many_arguments)]
+async fn serve_lob_batch<R: AsyncRuntime>(
+    tns: &mut TnsStream<R>,
+    session: &dyn crate::contract::BackendSession,
+    hooks: &HookState,
+    entry: &mut CursorEntry,
+    lobs: &mut crate::lob::LobStore,
+    batch: usize,
+    budget: usize,
+    response_completion: bool,
+    reply: crate::lob::RowsReply,
+    req_seq: u8,
+) -> Result<bool> {
+    // The store holds content until it is read, so it counts like pending
+    // output: `budget` cuts the batch the same way.
+    let pulled = race_break(tns, session, hooks, entry.cursor.pull_capped(batch, budget)).await?;
+    match pulled {
+        Ok(rows) => {
+            let more = !entry.cursor.is_exhausted();
+            hooks
+                .current_statement
+                .store(entry.statement_seq, Ordering::Relaxed);
+            let sent = rows.len();
+            let response = crate::lob::build_rows_response(
+                entry.cursor.columns(),
+                rows,
+                &entry.lob_inline,
+                lobs,
+                more,
+                response_completion,
+                reply,
+            );
+            tns.write_packet(PacketType::Data, &response).await?;
+            hooks.emit(crate::events::ServerEvent::Fetch {
+                connection_id: hooks.connection_id,
+                statement_id: entry.statement_seq,
+                rows: sent,
+            });
+            Ok(more)
+        }
+        Err(e) => {
+            let (code, message, error_pos) = oracle_error_for_pos(&e);
+            // Only the compact thin dialect reaches a LOB cursor.
+            write_error_response(
+                tns,
+                hooks,
+                false,
+                response_completion,
+                false,
+                code,
+                &message,
+                error_pos,
+                req_seq,
+            )
+            .await?;
+            Ok(false)
+        }
+    }
 }
 
 fn warn_backend_error(session_id: u64, operation: &str, translated_sql: &str, error: &Error) {

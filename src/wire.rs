@@ -611,7 +611,7 @@ const TTC_MSG_PARAMETER: u8 = 0x08;
 /// TTC status message type.
 const TTC_MSG_STATUS: u8 = 0x09;
 /// TTC end-of-response marker (message type 29).
-const TTC_MSG_END_OF_RESPONSE: u8 = 0x1d;
+pub(crate) const TTC_MSG_END_OF_RESPONSE: u8 = 0x1d;
 
 /// Append a `STATUS` message (`call_status = 0`, `seq = 0`). Strict thin
 /// drivers treat this as the end of the response when the server has not
@@ -3193,7 +3193,7 @@ pub fn build_fetch_response(
 
 /// End-of-call layout for Fetch continuations to oracle-rs (`parse_error_message_info`:
 /// 10-byte literal rowid, stops after `error_num` + `row_count`).
-fn write_fetch_end_of_call(
+pub(crate) fn write_fetch_end_of_call(
     buf: &mut WriteBuffer,
     error_code: u32,
     message: Option<&str>,
@@ -3903,7 +3903,7 @@ fn write_end_of_call(
 /// Strict thin drivers key the 20c fields off the negotiated TTC field
 /// version (12.2 here), so writing them shifts the driver's read of the error
 /// number / message.
-fn write_end_of_call_ext(
+pub(crate) fn write_end_of_call_ext(
     buf: &mut WriteBuffer,
     error_code: u32,
     message: Option<&str>,
@@ -4198,7 +4198,7 @@ fn write_end_of_call_jdbc(
 
 /// Minimal RowHeader preceding each RowData in a fetch continuation. Matches
 /// the fields skipped by oracle-rs's `parse_row_header` / `parse_fetch_response`.
-fn write_row_header(buf: &mut WriteBuffer) {
+pub(crate) fn write_row_header(buf: &mut WriteBuffer) {
     buf.write_u8(0x06); // RowHeader
     buf.write_ub1(0); // flags
     buf.write_ub2(0); // num requests
@@ -4292,6 +4292,32 @@ impl ColumnMeta {
             type_name: None,
             position: 1,
         }
+    }
+
+    /// Oracle `CLOB` (type 112), delivered through a locator (see [`crate::lob`]).
+    pub fn clob(name: impl Into<String>) -> Self {
+        Self {
+            oracle_type: 112,
+            charset_id: CHARSET_UTF8,
+            charset_form: 1,
+            ..Self::raw(name, 112)
+        }
+    }
+
+    /// Oracle `BLOB` (type 113), delivered through a locator.
+    pub fn blob(name: impl Into<String>) -> Self {
+        Self {
+            oracle_type: 113,
+            ..Self::raw(name, 112)
+        }
+    }
+
+    pub fn is_lob(&self) -> bool {
+        matches!(self.oracle_type, 112 | 113)
+    }
+
+    pub fn is_blob(&self) -> bool {
+        self.oracle_type == 113
     }
 
     /// Oracle DATE (7-byte date/time form, with second precision).

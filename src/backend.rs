@@ -122,6 +122,9 @@ pub struct DescribeCaps {
     /// non-zero TIMESTAMP scale the same way it does on NUMBER scale.
     pub timestamp_scale_zero: bool,
     pub datetime_as_date: bool,
+    /// The client can be handed LOB locators ([`crate::lob`]): CLOB and BLOB
+    /// columns may be described as such.
+    pub lob_locators: bool,
 }
 
 impl DescribeCaps {
@@ -134,6 +137,7 @@ impl DescribeCaps {
         oci: false,
         timestamp_scale_zero: false,
         datetime_as_date: false,
+        lob_locators: false,
     };
 
     /// Pick the describe-fidelity level from negotiated wire capabilities.
@@ -161,6 +165,7 @@ impl DescribeCaps {
             oci: oci_dialect,
             timestamp_scale_zero: false,
             datetime_as_date: false,
+            lob_locators: !newer_describe_framing && !oci_dialect,
         }
     }
 }
@@ -196,5 +201,7 @@ mod describe_caps_tests {
         assert!(caps.native_timestamps);
         assert!(caps.native_binary_floats);
         assert!(!caps.datetime_as_date);
+        assert!(caps.lob_locators);
+        assert!(!DescribeCaps::for_client(true, true, false, false).lob_locators);
     }
 }
