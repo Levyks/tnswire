@@ -1000,7 +1000,7 @@ pub struct ExecuteRequest {
     /// The Oracle datatype code of each bind, in client order. Kept so a later
     /// `REEXECUTE`/`REEXECUTE_AND_FETCH` — which does not re-send the describe —
     /// can decode its value block ([`parse_reexecute_request`]).
-    pub bind_types: Vec<u8>,
+    pub bind_types: Vec<BindType>,
     /// Rows the client asked to prefetch (its array/fetch size). 0 = unset.
     pub prefetch: u32,
     /// Iteration count from the Execute header. `executemany` / JDBC batch send
@@ -1182,9 +1182,29 @@ fn validate_batch_iterations(
     Ok(())
 }
 
+/// How one bind's value block decodes: its Oracle datatype, and whether it is
+/// in the national character set (charset form 2), which ojdbc sends as
+/// AL16UTF16 for `setNString`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BindType {
+    pub oracle_type: u8,
+    pub national: bool,
+}
+
+impl From<u8> for BindType {
+    /// A datatype whose charset form the client did not describe.
+    fn from(oracle_type: u8) -> Self {
+        Self {
+            oracle_type,
+            national: false,
+        }
+    }
+}
+
 /// Shared tail of the thin bind descriptor layout used by both the strict and
-/// scan parsers. The type byte has already been read by the caller.
-fn read_thin_bind_descriptor_tail(buf: &mut ReadBuffer) -> Result<()> {
+/// scan parsers. The type byte has already been read by the caller; the
+/// charset form is returned.
+fn read_thin_bind_descriptor_tail(buf: &mut ReadBuffer) -> Result<u8> {
     buf.read_u8()?; // flags
     buf.read_u8()?; // precision
     buf.read_u8()?; // scale
@@ -1199,7 +1219,7 @@ fn read_thin_bind_descriptor_tail(buf: &mut ReadBuffer) -> Result<()> {
         buf.read_ub2()?; // scalar version
     }
     buf.read_ub2()?; // charset id
-    buf.read_u8()?; // charset form
+    let charset_form = buf.read_u8()?;
     buf.read_ub4()?; // LOB prefetch
     // oracle-rs/python-oracledb carry a zero oaccolid here; ojdbc omits the
     // field. A zero compact ub4 is exactly one zero byte, while a following
@@ -1207,7 +1227,7 @@ fn read_thin_bind_descriptor_tail(buf: &mut ReadBuffer) -> Result<()> {
     if matches!(buf.peek_u8(), Ok(0)) {
         buf.read_ub4()?; // oaccolid (12.2+)
     }
-    Ok(())
+    Ok(charset_form)
 }
 
 /// Decode one tolerant bind value row from already-read `num_iters` entries;
@@ -1215,7 +1235,7 @@ fn read_thin_bind_descriptor_tail(buf: &mut ReadBuffer) -> Result<()> {
 /// duplicate/OUT-bind tolerance).
 fn read_bind_row(
     buf: &mut ReadBuffer,
-    bind_types: &[u8],
+    bind_types: &[BindType],
     what: &'static str,
 ) -> Result<Vec<BindValue>> {
     let capacity = bind_capacity(
@@ -1226,9 +1246,9 @@ fn read_bind_row(
         what,
     )?;
     let mut row = Vec::with_capacity(capacity);
-    for &oracle_type in bind_types {
+    for &bind_type in bind_types {
         match buf.read_bytes_with_length() {
-            Ok(raw) => row.push(decode_bind_value(oracle_type, raw)?),
+            Ok(raw) => row.push(decode_bind_value(bind_type, raw)?),
             Err(Error::BufferUnderflow { .. }) => break,
             Err(e) => return Err(e),
         }
@@ -1387,8 +1407,11 @@ fn parse_execute_strict(payload: &[u8]) -> Result<ExecuteRequest> {
                     limit: MAX_BINDS as u64,
                 });
             }
-            read_thin_bind_descriptor_tail(&mut buf)?;
-            bind_types.push(oracle_type);
+            let charset_form = read_thin_bind_descriptor_tail(&mut buf)?;
+            bind_types.push(BindType {
+                oracle_type,
+                national: charset_form == NATIONAL_CHARSET_FORM,
+            });
         }
     }
     if num_binds > 0 && binds_ptr != 0 && bind_types.is_empty() {
@@ -1555,8 +1578,11 @@ fn parse_execute_scan(payload: &[u8]) -> Result<ExecuteRequest> {
                 limit: MAX_BINDS as u64,
             });
         }
-        read_thin_bind_descriptor_tail(&mut buf)?;
-        bind_types.push(oracle_type);
+        let charset_form = read_thin_bind_descriptor_tail(&mut buf)?;
+        bind_types.push(BindType {
+            oracle_type,
+            national: charset_form == NATIONAL_CHARSET_FORM,
+        });
     }
 
     let mut binds = Vec::new();
@@ -1871,7 +1897,7 @@ fn parse_execute_request_oci_single(payload: &[u8]) -> Result<ExecuteRequest> {
     Ok(ExecuteRequest {
         sql,
         binds,
-        bind_types,
+        bind_types: bind_types.into_iter().map(BindType::from).collect(),
         prefetch: 0,
         num_iters: 1,
         bind_rows: Vec::new(),
@@ -2028,7 +2054,7 @@ pub fn parse_reparse_cursor_id_oci(payload: &[u8]) -> Option<u16> {
 pub fn parse_reexecute_request_oci(
     payload: &[u8],
     sql: &str,
-    bind_types: &[u8],
+    bind_types: &[BindType],
 ) -> Result<ExecuteRequest> {
     let mut req = parse_reexecute_request_oci_ex(payload, sql, bind_types, false)?;
     // Array re-execute (`executemany`): the iteration count is the second
@@ -2043,7 +2069,7 @@ pub fn parse_reexecute_request_oci(
 /// `rows` consecutive OCI value rows (`[0x07]` then per bind a length byte and
 /// bytes; `00` / `ff` / `fd <ind>` = NULL) ending at the end of the frame
 /// (give or take a short trailer). Tries each `0x07` from the front.
-fn oci_value_rows(payload: &[u8], types: &[u8], rows: usize) -> Option<Vec<Vec<BindValue>>> {
+fn oci_value_rows(payload: &[u8], types: &[BindType], rows: usize) -> Option<Vec<Vec<BindValue>>> {
     if types.len() > MAX_BINDS {
         return None;
     }
@@ -2110,7 +2136,7 @@ fn oci_value_rows(payload: &[u8], types: &[u8], rows: usize) -> Option<Vec<Vec<B
 pub fn parse_reexecute_request_oci_ex(
     payload: &[u8],
     sql: &str,
-    bind_types: &[u8],
+    bind_types: &[BindType],
     rescan_types: bool,
 ) -> Result<ExecuteRequest> {
     let nbinds = count_named_binds(sql).max(bind_types.len());
@@ -2172,7 +2198,7 @@ pub fn parse_reexecute_request_oci_ex(
             "OCI bind type capacity",
         )?;
         let mut types = Vec::with_capacity(capacity);
-        types.extend_from_slice(bind_types);
+        types.extend(bind_types.iter().map(|bind| bind.oracle_type));
         types
     };
 
@@ -2211,7 +2237,7 @@ pub fn parse_reexecute_request_oci_ex(
     Ok(ExecuteRequest {
         sql: sql.to_string(),
         binds,
-        bind_types: types,
+        bind_types: types.into_iter().map(BindType::from).collect(),
         prefetch: 0,
         num_iters: 1,
         bind_rows: Vec::new(),
@@ -2226,7 +2252,7 @@ pub fn parse_reexecute_request_oci_ex(
 pub fn parse_execute_values_scan(
     payload: &[u8],
     sql: &str,
-    bind_types: &[u8],
+    bind_types: &[BindType],
 ) -> Result<ExecuteRequest> {
     let n = bind_types.len();
     if n == 0 {
@@ -2325,7 +2351,7 @@ pub fn reexecute_prefetch(payload: &[u8]) -> Option<u32> {
 pub fn parse_reexecute_request(
     payload: &[u8],
     sql: &str,
-    bind_types: &[u8],
+    bind_types: &[BindType],
 ) -> Result<ExecuteRequest> {
     let mut buf = ReadBuffer::from_slice(payload);
     buf.read_u16_be()?; // data flags
@@ -2428,15 +2454,40 @@ fn locate_sql_body(tail: &[u8], sql_len: usize) -> Option<usize> {
     None
 }
 
-fn decode_bind_value(oracle_type: u8, raw: Option<Vec<u8>>) -> Result<BindValue> {
+/// Charset form of national character data.
+const NATIONAL_CHARSET_FORM: u8 = 2;
+
+fn decode_bind_value(bind_type: impl Into<BindType>, raw: Option<Vec<u8>>) -> Result<BindValue> {
+    let BindType {
+        oracle_type,
+        national,
+    } = bind_type.into();
     let Some(raw) = raw else {
         return Ok(BindValue::Null);
     };
     match oracle_type {
+        // National text arrives in AL16UTF16.
+        1 | 8 | 9 | 96 if national => {
+            if raw.len() % 2 != 0 {
+                return Err(Error::DataConversionError(
+                    "national bind string has an odd number of bytes".into(),
+                ));
+            }
+            let units = raw.as_chunks::<2>().0.iter().map(|unit| u16::from_be_bytes(*unit));
+            char::decode_utf16(units)
+                .collect::<std::result::Result<String, _>>()
+                .map(BindValue::String)
+                .map_err(|e| {
+                    Error::DataConversionError(format!("national bind string is not UTF-16: {e}"))
+                })
+        }
         1 | 8 | 9 | 96 => String::from_utf8(raw)
             .map(BindValue::String)
             .map_err(|e| Error::DataConversionError(format!("bind string is not UTF-8: {e}"))),
         2 => decode_oracle_number(&raw).map(BindValue::Number),
+        // Oracle has no zero-length RAW: an empty binary bind is NULL, which
+        // is how ojdbc sends `setNull` for BLOB and RAW.
+        23 if raw.is_empty() => Ok(BindValue::Null),
         23 => Ok(BindValue::Bytes(raw)),
         12 | 180 | 181 | 231 => decode_oracle_temporal(&raw, oracle_type),
         101 => {
@@ -3203,15 +3254,7 @@ fn build_query_response_inner(
     // ojdbc's execute+fetch response frames rows as a RowHeader (`0x06`)
     // then one `0x07` RowData each.
     if newer_describe_framing && !rows.is_empty() {
-        let n = rows.len() as u16;
-        buf.write_u8(0x06); // RowHeader
-        buf.write_u8(0); // rxhflg (no bits 8/16)
-        buf.write_ub2(n); // numRqsts
-        buf.write_ub2(0); // iterNum
-        buf.write_ub2(n); // numItersThisTime
-        buf.write_ub2(0); // uacBufLength (must be 0)
-        write_dalc(&mut buf, &[]); // bit-vector
-        write_dalc(&mut buf, &[]); // trailing DALC
+        write_jdbc_row_header(&mut buf, rows.len());
     }
 
     // RowData
@@ -3440,6 +3483,20 @@ pub(crate) fn write_fetch_end_of_call(
 /// managed): the Oracle-standard `0x06` RowHeader, one `0x07` RowData per row,
 /// then the shared `0x04` end-of-call (`1403` = end of fetch on the last
 /// batch), no STATUS.
+/// The RowHeader (`0x06`) ojdbc and ODP.NET read once before a batch of
+/// `rows` RowData messages.
+pub(crate) fn write_jdbc_row_header(buf: &mut WriteBuffer, rows: usize) {
+    let n = rows as u16;
+    buf.write_u8(0x06); // RowHeader
+    buf.write_u8(0); // rxhflg (no bits 8/16)
+    buf.write_ub2(n); // numRqsts
+    buf.write_ub2(0); // iterNum
+    buf.write_ub2(n); // numItersThisTime
+    buf.write_ub2(0); // uacBufLength (must be 0)
+    write_dalc(buf, &[]); // bit-vector
+    write_dalc(buf, &[]); // trailing DALC
+}
+
 pub fn build_fetch_response_jdbc(
     rows: &[Vec<Option<Vec<u8>>>],
     cursor_id: u16,
@@ -3449,15 +3506,7 @@ pub fn build_fetch_response_jdbc(
     let mut buf = WriteBuffer::new();
     buf.write_u16_be(0); // data flags
     if !rows.is_empty() {
-        let n = rows.len() as u16;
-        buf.write_u8(0x06); // RowHeader
-        buf.write_u8(0); // rxhflg
-        buf.write_ub2(n); // numRqsts
-        buf.write_ub2(0); // iterNum
-        buf.write_ub2(n); // numItersThisTime
-        buf.write_ub2(0); // uacBufLength
-        write_dalc(&mut buf, &[]); // bit-vector
-        write_dalc(&mut buf, &[]); // trailing DALC
+        write_jdbc_row_header(&mut buf, rows.len());
     }
     for row in rows {
         buf.write_u8(0x07); // RowData
@@ -3616,7 +3665,7 @@ pub fn build_plsql_response(
 
 /// oracle-rs derives "more rows" from `row_count > 0` on the end-of-call
 /// message; keep it non-zero only while the cursor is still open.
-fn row_count_field(has_more: bool) -> u64 {
+pub(crate) fn row_count_field(has_more: bool) -> u64 {
     if has_more { 1 } else { 0 }
 }
 
@@ -4347,7 +4396,7 @@ fn write_describe_tail(buf: &mut WriteBuffer) {
 /// follow: both clients' receive loops exit on the `0x04` itself. Verified
 /// byte-for-byte against a live Oracle XE wire capture.
 #[allow(clippy::too_many_arguments)]
-fn write_end_of_call_jdbc(
+pub(crate) fn write_end_of_call_jdbc(
     buf: &mut WriteBuffer,
     error_code: u32,
     message: Option<&str>,
@@ -4873,7 +4922,8 @@ mod tests {
                 framed[3] = 0x5e; // Execute
             }
             let _ = parse_execute_request(&framed);
-            let _ = parse_reexecute_request(&framed, "SELECT 1", &[2, 2, 2]);
+            let _ =
+                parse_reexecute_request(&framed, "SELECT 1", &[2, 2, 2].map(super::BindType::from));
             let _ = parse_auth_phase_one_request(body);
         }
     }
@@ -4969,7 +5019,7 @@ mod tests {
             1,
         );
         let parsed = parse_execute_request(&valid).expect("valid execute");
-        assert_eq!(parsed.bind_types, vec![2]);
+        assert_eq!(parsed.bind_types, vec![super::BindType::from(2)]);
         assert_eq!(parsed.binds, vec![BindValue::Number("1".into())]);
 
         // A long string bind value uses oracle-rs's unterminated long form.
@@ -5102,7 +5152,7 @@ mod tests {
         let error = super::parse_reexecute_request_oci(
             &reexecute,
             "SELECT :1 FROM DUAL",
-            &[2],
+            &[2].map(super::BindType::from),
         )
         .unwrap_err();
         assert!(matches!(error, Error::InvalidCount { .. }), "{error}");
@@ -5112,7 +5162,7 @@ mod tests {
         let ok = super::parse_reexecute_request_oci(
             &reexecute,
             "SELECT :1 FROM DUAL",
-            &[2],
+            &[2].map(super::BindType::from),
         )
         .expect("scalar reexecute");
         assert_eq!(ok.sql, "SELECT :1 FROM DUAL");
@@ -5142,7 +5192,12 @@ mod tests {
             0x78, 0x7c, 0x01, 0x03, 0x01, 0x01, 0x01,
         ];
         assert_eq!(parse_reexecute_cursor_id(&payload), Some(1));
-        let req = parse_execute_values_scan(&payload, "SELECT ?", &[1, 1, 12, 12]).unwrap();
+        let req = parse_execute_values_scan(
+            &payload,
+            "SELECT ?",
+            &[1, 1, 12, 12].map(super::BindType::from),
+        )
+        .unwrap();
         assert_eq!(req.binds.len(), 4);
         assert!(matches!(req.binds[0], BindValue::String(ref s) if s == "M1"));
         assert!(matches!(req.binds[2], BindValue::Temporal(ref s) if s.contains("2024-01-01")));
@@ -5383,6 +5438,40 @@ mod tests {
         assert!(
             compact.windows(3).any(|w| w == [0x0a, 0x01, 0x02]),
             "expected prec=10 raw + scale=+2 compact in {compact:02x?}"
+        );
+    }
+
+    /// ojdbc sends `setNString` values in AL16UTF16 with charset form 2;
+    /// other character binds stay UTF-8.
+    #[test]
+    fn national_character_binds_decode_as_utf16() {
+        let national = super::BindType {
+            oracle_type: 1,
+            national: true,
+        };
+        let text = "na\u{ef}ve \u{65e5}\u{672c} \u{1d11e}";
+        let raw: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(
+            super::decode_bind_value(national, Some(raw)).unwrap(),
+            BindValue::String(text.into())
+        );
+        assert!(super::decode_bind_value(national, Some(vec![0, 0x61, 0])).is_err());
+        assert!(super::decode_bind_value(national, Some(vec![0xd8, 0x34])).is_err());
+        assert_eq!(
+            super::decode_bind_value(1, Some(text.as_bytes().to_vec())).unwrap(),
+            BindValue::String(text.into())
+        );
+    }
+
+    #[test]
+    fn an_empty_raw_bind_is_null() {
+        assert_eq!(
+            super::decode_bind_value(23, Some(Vec::new())).unwrap(),
+            BindValue::Null
+        );
+        assert_eq!(
+            super::decode_bind_value(23, Some(vec![0])).unwrap(),
+            BindValue::Bytes(vec![0])
         );
     }
 }

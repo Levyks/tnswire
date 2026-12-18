@@ -1,11 +1,14 @@
 //! LOB locators and chunked LOB reads for the compact thin dialect
-//! (python-oracledb thin, oracle-rs).
+//! (python-oracledb thin, oracle-rs) and for ojdbc thin.
 //!
 //! A column described as CLOB or BLOB travels as a locator: the content stays
 //! on the server in a byte-bounded [`LobStore`] and the client reads it with
-//! the LOB operation RPC (TTC function 0x60) in pieces of its choosing. The
-//! other dialects frame LOB values and requests differently; they are not
-//! served and a backend must not describe LOB columns to them.
+//! the LOB operation RPC (TTC function 0x60) in pieces of its choosing. ojdbc
+//! first redefines the columns with LOB prefetch and takes each value's
+//! leading data with its locator, as from Oracle; its cells, locators and
+//! jdbc framing follow live Oracle captures. OCI and ODP.NET frame LOB values
+//! differently; they are not served and a backend must not describe LOB
+//! columns to them.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -39,20 +42,44 @@ const CHUNK_SIZE: u32 = 8132;
 const TYPE_LONG: u8 = 8;
 const TYPE_LONG_RAW: u8 = 24;
 
+/// Bit of a define's continuation flags asking for LOB prefetch: the value's
+/// size, chunk size and leading data travel with the locator.
+const LOB_PREFETCH_FLAG: u64 = 0x0200_0000;
+/// AL16UTF16, the charset ojdbc reads CLOB prefetch data in.
+const AL16UTF16: u16 = 2000;
+/// Charset forms of a character column.
+const FORM_IMPLICIT: u8 = 1;
+const FORM_NCHAR: u8 = 2;
+
+/// How a stored value counts and cuts its units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Binary,
+    /// UTF-8 text; when ASCII, byte offsets equal character offsets.
+    Utf8 {
+        ascii: bool,
+    },
+    /// UTF-16BE text counted in code units, as ojdbc counts CLOB and NCLOB
+    /// characters.
+    Utf16,
+}
+
 struct LobEntry {
     data: Vec<u8>,
-    binary: bool,
-    /// Byte offsets equal character offsets.
-    ascii: bool,
+    encoding: Encoding,
 }
 
 impl LobEntry {
     /// Length in the unit the client counts: bytes, or characters for a CLOB.
     fn len(&self) -> u64 {
-        if self.binary || self.ascii {
-            self.data.len() as u64
-        } else {
-            self.data.iter().filter(|byte| (**byte & 0xC0) != 0x80).count() as u64
+        match self.encoding {
+            Encoding::Binary | Encoding::Utf8 { ascii: true } => self.data.len() as u64,
+            Encoding::Utf8 { ascii: false } => self
+                .data
+                .iter()
+                .filter(|byte| (**byte & 0xC0) != 0x80)
+                .count() as u64,
+            Encoding::Utf16 => (self.data.len() / 2) as u64,
         }
     }
 
@@ -60,12 +87,20 @@ impl LobEntry {
     fn slice(&self, offset: u64, amount: u64) -> (&[u8], u64) {
         let skip = usize::try_from(offset.saturating_sub(1)).unwrap_or(usize::MAX);
         let take = usize::try_from(amount).unwrap_or(usize::MAX);
-        if self.binary || self.ascii {
-            let start = skip.min(self.data.len());
-            let end = start.saturating_add(take).min(self.data.len());
-            return (&self.data[start..end], (end - start) as u64);
-        }
-        // UTF-8: a character starts at every non-continuation byte.
+        let width = match self.encoding {
+            Encoding::Binary | Encoding::Utf8 { ascii: true } => 1,
+            Encoding::Utf16 => 2,
+            Encoding::Utf8 { ascii: false } => return self.slice_utf8(skip, take, amount),
+        };
+        let start = skip.saturating_mul(width).min(self.data.len());
+        let end = start
+            .saturating_add(take.saturating_mul(width))
+            .min(self.data.len());
+        (&self.data[start..end], ((end - start) / width) as u64)
+    }
+
+    /// UTF-8: a character starts at every non-continuation byte.
+    fn slice_utf8(&self, skip: usize, take: usize, amount: u64) -> (&[u8], u64) {
         let mut starts = self
             .data
             .iter()
@@ -90,6 +125,47 @@ impl LobEntry {
     }
 }
 
+/// The LOB kind of a column handed to ojdbc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JdbcLob {
+    Blob,
+    Clob,
+    Nclob,
+}
+
+impl JdbcLob {
+    pub fn of(column: &ColumnMeta) -> Self {
+        if column.is_blob() {
+            Self::Blob
+        } else if column.charset_form == FORM_NCHAR {
+            Self::Nclob
+        } else {
+            Self::Clob
+        }
+    }
+
+    /// Locator bytes 4..8 as Oracle sets them for each kind: the LOB type,
+    /// and for a CLOB the varying-width bit that makes ojdbc read its data
+    /// as UTF-16.
+    fn flags(self) -> [u8; 4] {
+        match self {
+            Self::Blob => [0x01, 0x0c, 0x02, 0x80],
+            Self::Clob => [0x02, 0x0c, 0x82, 0x80],
+            Self::Nclob => [0x04, 0x4c, 0x02, 0x80],
+        }
+    }
+}
+
+/// Which client a locator is handed to, which fixes the stored encoding and
+/// the flag bytes the client reads from the locator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LobKind {
+    /// Compact thin: UTF-8 content, flag bytes clear.
+    Thin { binary: bool },
+    /// ojdbc: Oracle's flag bytes, character data as UTF-16.
+    Jdbc(JdbcLob),
+}
+
 /// The LOB values one connection has handed out locators for. Bounded by
 /// bytes: the oldest values are dropped first, and reading one of them then
 /// fails instead of growing the connection without limit.
@@ -112,8 +188,22 @@ impl LobStore {
         }
     }
 
-    /// Retain `data` and return its locator.
-    fn register(&mut self, data: Vec<u8>, binary: bool) -> [u8; LOCATOR_LEN] {
+    /// Retain `data` (UTF-8 for character LOBs) and return its locator.
+    fn register(&mut self, data: Vec<u8>, kind: LobKind) -> [u8; LOCATOR_LEN] {
+        let (data, encoding) = match kind {
+            LobKind::Thin { binary: true } | LobKind::Jdbc(JdbcLob::Blob) => {
+                (data, Encoding::Binary)
+            }
+            LobKind::Thin { binary: false } => {
+                let ascii = data.is_ascii();
+                (data, Encoding::Utf8 { ascii })
+            }
+            LobKind::Jdbc(_) => {
+                let text = String::from_utf8_lossy(&data);
+                let utf16 = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+                (utf16, Encoding::Utf16)
+            }
+        };
         while self.bytes.saturating_add(data.len()) > self.max_bytes {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -125,22 +215,22 @@ impl LobStore {
         self.next_id += 1;
         let id = self.next_id;
         self.bytes += data.len();
-        let ascii = !binary && data.is_ascii();
-        self.entries.insert(
-            id,
-            LobEntry {
-                data,
-                binary,
-                ascii,
-            },
-        );
+        self.entries.insert(id, LobEntry { data, encoding });
         self.order.push_back(id);
 
-        // Flag bytes 6 and 7 stay clear: UTF-8 content, not a temporary LOB.
         let mut locator = [0u8; LOCATOR_LEN];
         locator[1] = (LOCATOR_LEN - 2) as u8;
-        locator[3] = 4;
-        locator[4] = if binary { 0x01 } else { 0x02 };
+        match kind {
+            // Flag bytes 6 and 7 stay clear: UTF-8 content, not temporary.
+            LobKind::Thin { binary } => {
+                locator[3] = 4;
+                locator[4] = if binary { 0x01 } else { 0x02 };
+            }
+            LobKind::Jdbc(lob) => {
+                locator[3] = 2;
+                locator[4..8].copy_from_slice(&lob.flags());
+            }
+        }
         locator[16..24].copy_from_slice(&id.to_be_bytes());
         locator[24..28].copy_from_slice(LOCATOR_MAGIC);
         locator
@@ -168,15 +258,56 @@ pub struct DefineRequest {
     pub prefetch: u32,
     /// Data type the client defined each column as.
     pub column_types: Vec<u8>,
+    /// Per column, the LOB prefetch length when the define asks for LOB
+    /// prefetch.
+    pub lob_prefetch: Vec<Option<u32>>,
 }
 
 impl DefineRequest {
-    /// Which LOB columns the client wants as inline `LONG` values.
-    pub fn inline_columns(&self) -> Vec<bool> {
+    /// How each column's LOB cells are framed for the client that defined
+    /// them: `jdbc` for ojdbc, otherwise compact thin.
+    pub fn cells(&self, jdbc: bool) -> Vec<LobCell> {
         self.column_types
             .iter()
-            .map(|t| matches!(*t, TYPE_LONG | TYPE_LONG_RAW))
+            .zip(&self.lob_prefetch)
+            .map(|(data_type, prefetch)| {
+                if matches!(*data_type, TYPE_LONG | TYPE_LONG_RAW) {
+                    LobCell::Inline
+                } else if !jdbc {
+                    LobCell::Locator
+                } else if let Some(length) = prefetch {
+                    LobCell::JdbcPrefetch(*length)
+                } else {
+                    LobCell::JdbcLocator
+                }
+            })
             .collect()
+    }
+}
+
+/// How one LOB column of a result travels in each row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LobCell {
+    /// Compact thin: `ub4` locator length, `ub8` size, `ub4` chunk size and
+    /// the locator.
+    Locator,
+    /// A column the client defined as `LONG`/`LONG RAW`: the value inline.
+    Inline,
+    /// ojdbc without a define: `ub4` locator length and the locator.
+    JdbcLocator,
+    /// ojdbc with LOB prefetch: size, chunk size and up to this many leading
+    /// units of the value, then the locator.
+    JdbcPrefetch(u32),
+}
+
+impl LobCell {
+    /// The framing a client gets before (or without) a define.
+    pub fn default_for(jdbc: bool) -> Self {
+        if jdbc {
+            Self::JdbcLocator
+        } else {
+            Self::Locator
+        }
     }
 }
 
@@ -245,6 +376,7 @@ pub fn parse_define_request(payload: &[u8]) -> Option<DefineRequest> {
             return Ok(None);
         };
         let mut column_types = Vec::with_capacity(capacity);
+        let mut lob_prefetch = Vec::with_capacity(capacity);
         for _ in 0..columns {
             column_types.push(buf.read_u8()?);
             buf.read_u8()?; // flags
@@ -252,18 +384,20 @@ pub fn parse_define_request(payload: &[u8]) -> Option<DefineRequest> {
             buf.read_u8()?; // scale
             buf.read_ub4()?; // buffer size
             buf.read_ub4()?; // max elements
-            buf.read_ub8()?; // cont flags
+            let cont_flags = buf.read_ub8()?;
             buf.read_ub4()?; // OID
             buf.read_ub4()?; // version (ub2 on the wire, same compact form)
             buf.read_ub4()?; // charset id (ub2)
             buf.read_u8()?; // charset form
-            buf.read_ub4()?; // LOB prefetch length
+            let prefetch_length = buf.read_ub4()?;
             buf.read_ub4()?; // oaccolid
+            lob_prefetch.push((cont_flags & LOB_PREFETCH_FLAG != 0).then_some(prefetch_length));
         }
         Ok(Some(DefineRequest {
             cursor_id,
             prefetch,
             column_types,
+            lob_prefetch,
         }))
     })();
     parsed.ok().flatten()
@@ -278,43 +412,52 @@ pub enum RowsReply {
     Fetch,
 }
 
-/// Frame a batch of a LOB cursor. LOB cells become locators into `store`
-/// (or stay inline for columns the client defined as `LONG`).
+/// The client a reply is framed for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LobFraming {
+    /// Compact thin, ending as the answered call requires.
+    Thin(RowsReply),
+    /// ojdbc: one RowHeader per batch and the jdbc end-of-call.
+    Jdbc { cursor_id: u16, req_seq: u8 },
+}
+
+/// Frame a batch of a LOB cursor. LOB cells follow `cells` (missing entries
+/// take the framing's default); their values become locators into `store`.
 pub fn build_rows_response(
     columns: &[ColumnMeta],
     rows: Vec<Vec<Option<Vec<u8>>>>,
-    inline: &[bool],
+    cells: &[LobCell],
     store: &mut LobStore,
     has_more: bool,
     response_completion: bool,
-    reply: RowsReply,
+    framing: LobFraming,
 ) -> Bytes {
+    let jdbc = matches!(framing, LobFraming::Jdbc { .. });
     let mut buf = WriteBuffer::new();
-    buf.write_u16_be(if response_completion && !has_more {
+    buf.write_u16_be(if !jdbc && response_completion && !has_more {
         0x2000
     } else {
         0
     });
+    if jdbc && !rows.is_empty() {
+        wire::write_jdbc_row_header(&mut buf, rows.len());
+    }
     let row_count = rows.len() as u64;
     for row in rows {
-        wire::write_row_header(&mut buf);
+        if !jdbc {
+            wire::write_row_header(&mut buf);
+        }
         buf.write_u8(TTC_ROW_DATA);
         for (index, cell) in row.into_iter().enumerate() {
-            let column = columns.get(index);
-            let lob = column.is_some_and(ColumnMeta::is_lob);
-            if !lob {
-                buf.write_bytes_with_length(cell.as_deref());
-            } else if inline.get(index).copied().unwrap_or(false) {
-                buf.write_bytes_with_length(cell.as_deref());
-                buf.write_ub4(0); // null indicator
-                buf.write_ub4(0); // return code
-            } else {
-                write_locator_cell(
-                    &mut buf,
-                    cell,
-                    column.is_some_and(ColumnMeta::is_blob),
-                    store,
-                );
+            match columns.get(index).filter(|column| column.is_lob()) {
+                None => buf.write_bytes_with_length(cell.as_deref()),
+                Some(column) => {
+                    let framing = cells
+                        .get(index)
+                        .copied()
+                        .unwrap_or(LobCell::default_for(jdbc));
+                    write_lob_cell(&mut buf, cell, column, framing, store);
+                }
             }
         }
     }
@@ -323,43 +466,96 @@ pub fn build_rows_response(
     } else {
         (1403, Some("ORA-01403: no data found"))
     };
-    let counted = if has_more { row_count } else { 0 };
-    if response_completion {
-        wire::write_end_of_call_ext(&mut buf, code, message, counted, has_more, true, 0);
-        buf.write_u8(wire::TTC_MSG_END_OF_RESPONSE);
-    } else {
-        match reply {
-            // A define re-execute from oracle-rs (which negotiates no
-            // response completion) reads the lenient end-of-call layout with
-            // the 20c fields, like every other query response to it.
-            RowsReply::Define => {
-                wire::write_end_of_call(&mut buf, code, message, counted, has_more, 0)
-            }
-            RowsReply::Fetch => {
-                wire::write_fetch_end_of_call(&mut buf, code, message, counted, has_more)
+    match framing {
+        LobFraming::Jdbc { cursor_id, req_seq } => wire::write_end_of_call_jdbc(
+            &mut buf,
+            code,
+            message,
+            wire::row_count_field(has_more),
+            has_more,
+            req_seq,
+            cursor_id,
+            0,
+        ),
+        LobFraming::Thin(reply) => {
+            let counted = if has_more { row_count } else { 0 };
+            if response_completion {
+                wire::write_end_of_call_ext(&mut buf, code, message, counted, has_more, true, 0);
+                buf.write_u8(wire::TTC_MSG_END_OF_RESPONSE);
+            } else {
+                match reply {
+                    // A define re-execute from oracle-rs (which negotiates no
+                    // response completion) reads the lenient end-of-call
+                    // layout with the 20c fields, like every other query
+                    // response to it.
+                    RowsReply::Define => {
+                        wire::write_end_of_call(&mut buf, code, message, counted, has_more, 0)
+                    }
+                    RowsReply::Fetch => {
+                        wire::write_fetch_end_of_call(&mut buf, code, message, counted, has_more)
+                    }
+                }
             }
         }
     }
     buf.freeze()
 }
 
-/// `ub4 locator-length`, then for a value `ub8 size`, `ub4 chunk size` and the
-/// length-prefixed locator. NULL is the bare zero.
-fn write_locator_cell(
+/// One LOB cell. NULL is a bare zero locator length in every framing but
+/// `Inline`.
+fn write_lob_cell(
     buf: &mut WriteBuffer,
     cell: Option<Vec<u8>>,
-    binary: bool,
+    column: &ColumnMeta,
+    framing: LobCell,
     store: &mut LobStore,
 ) {
+    if framing == LobCell::Inline {
+        buf.write_bytes_with_length(cell.as_deref());
+        buf.write_ub4(0); // null indicator
+        buf.write_ub4(0); // return code
+        return;
+    }
     let Some(data) = cell else {
         buf.write_ub4(0);
         return;
     };
-    let locator = store.register(data, binary);
-    let size = store.get(&locator).map_or(0, LobEntry::len);
+    let kind = match framing {
+        LobCell::Inline | LobCell::Locator => LobKind::Thin {
+            binary: column.is_blob(),
+        },
+        LobCell::JdbcLocator | LobCell::JdbcPrefetch(_) => LobKind::Jdbc(JdbcLob::of(column)),
+    };
+    let locator = store.register(data, kind);
+    let entry = store.get(&locator).expect("a value just registered");
     buf.write_ub4(LOCATOR_LEN as u32);
-    buf.write_ub8(size);
-    buf.write_ub4(CHUNK_SIZE);
+    match framing {
+        LobCell::Inline | LobCell::JdbcLocator => {}
+        LobCell::Locator | LobCell::JdbcPrefetch(0) => {
+            buf.write_ub8(entry.len());
+            buf.write_ub4(CHUNK_SIZE);
+        }
+        LobCell::JdbcPrefetch(limit) => {
+            buf.write_ub8(entry.len());
+            buf.write_ub4(CHUNK_SIZE);
+            // Character data names its charset (a CLOB's is AL16UTF16; an
+            // NCLOB's is the national one) and its form.
+            match kind {
+                LobKind::Jdbc(JdbcLob::Clob) => {
+                    buf.write_ub2(2);
+                    buf.write_u16_be(AL16UTF16);
+                    buf.write_u8(FORM_IMPLICIT);
+                }
+                LobKind::Jdbc(JdbcLob::Nclob) => {
+                    buf.write_ub2(0);
+                    buf.write_u8(FORM_NCHAR);
+                }
+                _ => {}
+            }
+            let (leading, _) = entry.slice(1, u64::from(limit));
+            buf.write_bytes_with_length(Some(leading));
+        }
+    }
     buf.write_bytes_with_length(Some(&locator));
 }
 
@@ -421,6 +617,7 @@ pub fn answer_lob_request(
     request: &LobRequest,
     store: &LobStore,
     response_completion: bool,
+    jdbc_req_seq: Option<u8>,
 ) -> Result<Bytes> {
     let mut data: &[u8] = &[];
     let entry = || {
@@ -446,7 +643,12 @@ pub fn answer_lob_request(
         }
     };
     let mut buf = WriteBuffer::new();
-    buf.write_u16_be(if response_completion { 0x2000 } else { 0 });
+    let jdbc = jdbc_req_seq.is_some();
+    buf.write_u16_be(if response_completion && !jdbc {
+        0x2000
+    } else {
+        0
+    });
     if !data.is_empty() {
         buf.write_u8(TTC_LOB_DATA);
         buf.write_bytes_with_length(Some(data));
@@ -456,9 +658,17 @@ pub fn answer_lob_request(
     if request.amount.is_some() {
         buf.write_ub8(amount);
     }
-    wire::write_end_of_call_ext(&mut buf, 0, None, 0, false, true, 0);
-    if response_completion {
-        buf.write_u8(wire::TTC_MSG_END_OF_RESPONSE);
+    match jdbc_req_seq {
+        // ojdbc: the jdbc end-of-call echoing the request sequence.
+        Some(req_seq) => {
+            wire::write_end_of_call_jdbc(&mut buf, 0, None, 0, false, req_seq, 0, 0);
+        }
+        None => {
+            wire::write_end_of_call_ext(&mut buf, 0, None, 0, false, true, 0);
+            if response_completion {
+                buf.write_u8(wire::TTC_MSG_END_OF_RESPONSE);
+            }
+        }
     }
     Ok(buf.freeze())
 }
@@ -500,7 +710,7 @@ mod tests {
     #[test]
     fn character_reads_slice_on_character_boundaries() {
         let mut store = LobStore::new(1024);
-        let locator = store.register("aé€z".as_bytes().to_vec(), false);
+        let locator = store.register("aé€z".as_bytes().to_vec(), LobKind::Thin { binary: false });
         let entry = store.get(&locator).unwrap();
         assert_eq!(entry.len(), 4);
         assert_eq!(entry.slice(2, 2), ("é€".as_bytes(), 2));
@@ -511,12 +721,12 @@ mod tests {
     #[test]
     fn a_read_returns_the_requested_chunk_with_embedded_zeros() {
         let mut store = LobStore::new(1024);
-        let locator = store.register(vec![0, 1, 0, 2, 0], true);
+        let locator = store.register(vec![0, 1, 0, 2, 0], LobKind::Thin { binary: true });
         let frame = request_frame(OP_READ, &locator, 2, 3);
         let request = parse_lob_request(&frame).unwrap();
         assert_eq!(request.operation, OP_READ);
         assert_eq!((request.offset, request.amount), (2, Some(3)));
-        let reply = answer_lob_request(&request, &store, false).unwrap();
+        let reply = answer_lob_request(&request, &store, false, None).unwrap();
         // data flags, LOB data message, short length, bytes, parameter message.
         assert_eq!(&reply[..7], &[0, 0, TTC_LOB_DATA, 3, 1, 0, 2]);
         assert_eq!(reply[7], TTC_PARAMETER);
@@ -527,12 +737,12 @@ mod tests {
     #[test]
     fn the_store_is_bounded_by_bytes() {
         let mut store = LobStore::new(8);
-        let first = store.register(vec![1; 6], true);
-        let second = store.register(vec![2; 6], true);
+        let first = store.register(vec![1; 6], LobKind::Thin { binary: true });
+        let second = store.register(vec![2; 6], LobKind::Thin { binary: true });
         assert!(store.get(&first).is_none());
         assert!(store.get(&second).is_some());
         let request = parse_lob_request(&request_frame(OP_READ, &first, 1, 6)).unwrap();
-        assert!(answer_lob_request(&request, &store, false).is_err());
+        assert!(answer_lob_request(&request, &store, false, None).is_err());
     }
 
     #[test]
@@ -543,11 +753,11 @@ mod tests {
         let define = build_rows_response(
             &columns,
             rows.clone(),
-            &[false],
+            &[],
             &mut store,
             false,
             false,
-            RowsReply::Define,
+            LobFraming::Thin(RowsReply::Define),
         );
 
         let mut want = WriteBuffer::new();
@@ -568,22 +778,22 @@ mod tests {
         let fetch = build_rows_response(
             &columns,
             rows.clone(),
-            &[false],
+            &[],
             &mut store,
             false,
             false,
-            RowsReply::Fetch,
+            LobFraming::Thin(RowsReply::Fetch),
         );
         assert_ne!(define, fetch, "Fetch keeps the short oracle-rs end-of-call");
 
         let completed = build_rows_response(
             &columns,
             rows,
-            &[false],
+            &[],
             &mut store,
             false,
             true,
-            RowsReply::Define,
+            LobFraming::Thin(RowsReply::Define),
         );
         assert_eq!(
             completed.last().copied(),
@@ -649,6 +859,7 @@ mod tests {
                 cursor_id: 1,
                 prefetch: 10,
                 column_types: Vec::new(),
+                lob_prefetch: Vec::new(),
             })
         );
 
@@ -659,7 +870,11 @@ mod tests {
         }
         let parsed = parse_define_request(&define_request_frame(2, &two)).unwrap();
         assert_eq!(parsed.column_types, vec![TYPE_LONG, 112]);
-        assert_eq!(parsed.inline_columns(), vec![true, false]);
+        assert_eq!(parsed.cells(false), vec![LobCell::Inline, LobCell::Locator]);
+        assert_eq!(
+            parsed.cells(true),
+            vec![LobCell::Inline, LobCell::JdbcLocator]
+        );
 
         assert_eq!(
             parse_define_request(&define_request_frame(u32::MAX, &[])),
@@ -675,12 +890,205 @@ mod tests {
     fn locator_cells_and_null_cells_have_the_thin_layout() {
         let mut store = LobStore::new(1024);
         let mut buf = WriteBuffer::new();
-        write_locator_cell(&mut buf, None, false, &mut store);
-        write_locator_cell(&mut buf, Some(b"abc".to_vec()), false, &mut store);
+        let clob = ColumnMeta::clob("C");
+        write_lob_cell(&mut buf, None, &clob, LobCell::Locator, &mut store);
+        write_lob_cell(
+            &mut buf,
+            Some(b"abc".to_vec()),
+            &clob,
+            LobCell::Locator,
+            &mut store,
+        );
         let bytes = buf.freeze();
         // NULL, then: locator length 40, size 3, chunk size, 40-byte locator.
         assert_eq!(&bytes[..8], &[0, 1, 40, 1, 3, 2, 0x1f, 0xc4]);
         assert_eq!(bytes[8], 40);
         assert_eq!(bytes.len(), 9 + LOCATOR_LEN);
+    }
+
+    fn nclob(name: &str) -> ColumnMeta {
+        ColumnMeta {
+            charset_id: 2000,
+            charset_form: FORM_NCHAR,
+            ..ColumnMeta::clob(name)
+        }
+    }
+
+    fn utf16(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_be_bytes).collect()
+    }
+
+    /// ojdbc 23's define re-execute of `SELECT id, c, n, b` (NUMBER, CLOB,
+    /// NCLOB, BLOB), captured against Oracle 23 and stripped of the field
+    /// version 23 token: every LOB column asks for 32768 units of prefetch.
+    #[test]
+    fn ojdbc_define_asks_for_lob_prefetch() {
+        let frame: Vec<u8> = (0..DEFINE_HEX.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&DEFINE_HEX[at..at + 2], 16).unwrap())
+            .collect();
+        let define = parse_define_request(&frame).expect("ojdbc define parses");
+        assert_eq!(define.cursor_id, 4);
+        assert_eq!(define.column_types, vec![2, 112, 112, 113]);
+        assert_eq!(
+            define.lob_prefetch,
+            vec![None, Some(32768), Some(32768), Some(32768)]
+        );
+        assert_eq!(define.cells(true)[1..], [LobCell::JdbcPrefetch(32768); 3]);
+    }
+    const DEFINE_HEX: &str = "0800035e0c0280500104000001010d00000000047fffffff0000000000000001010400000100000000000000000000000000000000010a00000000000101000000000002030000047fffffff00000000020369010000700300000000040200000000000203690102800000700300000000040200000000000207d00202800000710300000000040200000000000203690102800000";
+
+    /// The prefetch cells Oracle sends ojdbc: size, chunk size, the charset of
+    /// character data (AL16UTF16 for a CLOB, implicit for an NCLOB), the
+    /// leading data and the locator; a bare zero for NULL.
+    #[test]
+    fn jdbc_prefetch_cells_follow_the_oracle_layout() {
+        let mut store = LobStore::new(1 << 20);
+        let mut buf = WriteBuffer::new();
+        let prefetch = LobCell::JdbcPrefetch(32768);
+        write_lob_cell(
+            &mut buf,
+            Some(b"hello clob".to_vec()),
+            &ColumnMeta::clob("C"),
+            prefetch,
+            &mut store,
+        );
+        let clob = buf.freeze().to_vec();
+        let mut want = vec![
+            1,
+            40,
+            1,
+            10,
+            2,
+            0x1f,
+            0xc4,
+            1,
+            2,
+            0x07,
+            0xd0,
+            FORM_IMPLICIT,
+            20,
+        ];
+        want.extend(utf16("hello clob"));
+        want.push(40);
+        assert_eq!(&clob[..want.len()], &want[..]);
+        assert_eq!(clob.len(), want.len() + LOCATOR_LEN);
+        assert_eq!(
+            &clob[want.len() + 4..want.len() + 8],
+            &[0x02, 0x0c, 0x82, 0x80]
+        );
+
+        let text = "na\u{ef}ve \u{65e5}\u{672c} \u{20ac}";
+        let mut buf = WriteBuffer::new();
+        write_lob_cell(
+            &mut buf,
+            Some(text.as_bytes().to_vec()),
+            &nclob("N"),
+            prefetch,
+            &mut store,
+        );
+        let nclob_cell = buf.freeze().to_vec();
+        let mut want = vec![1, 40, 1, 10, 2, 0x1f, 0xc4, 0, FORM_NCHAR, 20];
+        want.extend(utf16(text));
+        want.push(40);
+        assert_eq!(&nclob_cell[..want.len()], &want[..]);
+        assert_eq!(
+            &nclob_cell[want.len() + 4..want.len() + 8],
+            &[0x04, 0x4c, 0x02, 0x80]
+        );
+
+        let mut buf = WriteBuffer::new();
+        write_lob_cell(
+            &mut buf,
+            Some(vec![1, 2, 3, 0xff]),
+            &ColumnMeta::blob("B"),
+            prefetch,
+            &mut store,
+        );
+        write_lob_cell(&mut buf, None, &ColumnMeta::blob("B"), prefetch, &mut store);
+        let blob = buf.freeze().to_vec();
+        let want = [1, 40, 1, 4, 2, 0x1f, 0xc4, 4, 1, 2, 3, 0xff, 40];
+        assert_eq!(&blob[..want.len()], &want[..]);
+        assert_eq!(
+            &blob[want.len() + 4..want.len() + 8],
+            &[0x01, 0x0c, 0x02, 0x80]
+        );
+        assert_eq!(blob[want.len() + LOCATOR_LEN..], [0], "NULL is a bare zero");
+    }
+
+    /// A prefetch shorter than the value carries only its leading units; the
+    /// rest is read through the locator, counted in UTF-16 code units.
+    #[test]
+    fn jdbc_prefetch_is_cut_and_reads_continue_in_utf16_units() {
+        let mut store = LobStore::new(1 << 20);
+        let mut buf = WriteBuffer::new();
+        let text = "a\u{e9}\u{1d11e}z";
+        write_lob_cell(
+            &mut buf,
+            Some(text.as_bytes().to_vec()),
+            &ColumnMeta::clob("C"),
+            LobCell::JdbcPrefetch(2),
+            &mut store,
+        );
+        let cell = buf.freeze().to_vec();
+        // size 5 units (the clef is a surrogate pair), then two units inline.
+        assert_eq!(&cell[..4], &[1, 40, 1, 5]);
+        let data_at = 4 + 3 + 2 + 2 + 1;
+        assert_eq!(cell[data_at], 4);
+        assert_eq!(&cell[data_at + 1..data_at + 5], &utf16("a\u{e9}")[..]);
+        let locator = &cell[cell.len() - LOCATOR_LEN..];
+
+        let request = parse_lob_request(&request_frame(OP_READ, locator, 3, 3)).unwrap();
+        let reply = answer_lob_request(&request, &store, false, Some(9)).unwrap();
+        assert_eq!(
+            &reply[..2],
+            &[0, 0],
+            "jdbc replies carry no completion flag"
+        );
+        assert_eq!(reply[2], TTC_LOB_DATA);
+        assert_eq!(&reply[3..10], &[6, 0xd8, 0x34, 0xdd, 0x1e, 0x00, 0x7a]);
+        assert_eq!(reply[10], TTC_PARAMETER);
+        assert_eq!(&reply[11..11 + LOCATOR_LEN], locator);
+        assert_eq!(&reply[11 + LOCATOR_LEN..13 + LOCATOR_LEN], &[1, 3]);
+        assert_eq!(
+            reply[13 + LOCATOR_LEN],
+            0x04,
+            "the jdbc end-of-call follows"
+        );
+
+        let request = parse_lob_request(&request_frame(OP_GET_LENGTH, locator, 0, 0)).unwrap();
+        let reply = answer_lob_request(&request, &store, false, Some(9)).unwrap();
+        assert_eq!(&reply[3 + LOCATOR_LEN..5 + LOCATOR_LEN], &[1, 5]);
+    }
+
+    /// Without a define ojdbc gets the locator alone, and a batch is framed
+    /// with one jdbc RowHeader and the jdbc end-of-call.
+    #[test]
+    fn jdbc_rows_without_a_define_carry_bare_locators() {
+        let columns = vec![ColumnMeta::varchar("ID", 10), ColumnMeta::clob("C")];
+        let rows = vec![vec![Some(b"1".to_vec()), Some(b"x".to_vec())]];
+        let mut store = LobStore::new(1024);
+        let reply = build_rows_response(
+            &columns,
+            rows,
+            &[],
+            &mut store,
+            false,
+            true,
+            LobFraming::Jdbc {
+                cursor_id: 4,
+                req_seq: 7,
+            },
+        );
+        let mut want = WriteBuffer::new();
+        want.write_u16_be(0);
+        wire::write_jdbc_row_header(&mut want, 1);
+        want.write_u8(TTC_ROW_DATA);
+        want.write_bytes_with_length(Some(b"1"));
+        want.write_ub4(LOCATOR_LEN as u32);
+        let want = want.freeze();
+        assert_eq!(&reply[..want.len()], &want[..]);
+        assert_eq!(reply[want.len()], LOCATOR_LEN as u8);
+        assert_eq!(reply[want.len() + 1 + LOCATOR_LEN], 0x04);
     }
 }

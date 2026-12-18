@@ -48,7 +48,7 @@ fn plsql_refcursor_frame_parses_with_sql_and_binds() {
         request.binds[3]
     );
     assert_eq!(request.bind_types.len(), 4);
-    assert_eq!(request.bind_types[3], 102);
+    assert_eq!(request.bind_types[3].oracle_type, 102);
 }
 
 /// ojdbc11 23.x close sequence regression: the driver defers cursor closes

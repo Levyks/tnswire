@@ -154,7 +154,7 @@ impl DescribeCaps {
         oci_dialect: bool,
         na_without_version_list: bool,
     ) -> Self {
-        let _ = (response_completion, na_without_version_list); // scale compactness is a wire concern
+        let _ = response_completion; // scale compactness is a wire concern
         Self {
             // ojdbc and ODP.NET both need compact sb1 scale on the jdbc
             // describe path. Both get real NUMBER(p,s) / TIMESTAMP scale.
@@ -170,7 +170,9 @@ impl DescribeCaps {
             oci: oci_dialect,
             timestamp_scale_zero: false,
             datetime_as_date: false,
-            lob_locators: !newer_describe_framing && !oci_dialect,
+            // Compact thin clients and ojdbc take LOB locators; OCI and
+            // ODP.NET (newer framing without a version list) do not.
+            lob_locators: !oci_dialect && (!newer_describe_framing || !na_without_version_list),
         }
     }
 }
@@ -208,7 +210,13 @@ mod describe_caps_tests {
         assert!(caps.native_intervals);
         assert!(!caps.datetime_as_date);
         assert!(caps.lob_locators);
-        assert!(!DescribeCaps::for_client(true, true, false, false).lob_locators);
+    }
+
+    #[test]
+    fn ojdbc_takes_lob_locators_but_odpnet_and_oci_do_not() {
+        assert!(DescribeCaps::for_client(true, true, false, false).lob_locators);
+        assert!(!DescribeCaps::for_client(true, true, false, true).lob_locators);
+        assert!(!DescribeCaps::for_client(true, false, true, false).lob_locators);
     }
 
     #[test]
@@ -231,7 +239,6 @@ mod describe_caps_tests {
         ] {
             assert!(!caps.native_binary_floats);
             assert!(!caps.native_intervals);
-            assert!(!caps.lob_locators);
         }
     }
 }

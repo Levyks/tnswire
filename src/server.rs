@@ -406,8 +406,8 @@ struct CursorEntry {
     /// no-SQL `0x5E` naming its id is the driver's refcursor *fetch* —
     /// serve rows from the live cursor instead of resolving a statement.
     refcursor: bool,
-    /// LOB columns the client defined as inline `LONG`.
-    lob_inline: Vec<bool>,
+    /// How each LOB column travels, as the client last defined it.
+    lob_cells: Vec<crate::lob::LobCell>,
 }
 
 /// The TNS/TTI wire server. Accepts Oracle client connections, runs the TNS
@@ -1341,6 +1341,9 @@ async fn handle_connection<R: AsyncRuntime>(
     let oci_dialect = profile.oci_dialect();
     let na_without_version_list = profile.na_without_version_list();
     let newer_describe_framing = profile.newer_describe_framing() || oci_dialect;
+    // ojdbc thin takes LOB locators in its own framing; OCI and ODP.NET
+    // (which negotiates without a version list) are not served LOBs.
+    let jdbc_lobs = profile.newer_describe_framing() && !oci_dialect && !na_without_version_list;
     let response_completion = profile.wants_response_completion();
     let username = if oci_dialect {
         let (user, pairs) = wire::parse_oci_auth(&auth1.payload);
@@ -1658,7 +1661,7 @@ async fn handle_connection<R: AsyncRuntime>(
     // The Oracle SQL text + bind datatype list of the statement last prepared on
     // this session's cursor. `REEXECUTE` / `REEXECUTE_AND_FETCH` re-run it
     // without re-sending either, so the server has to remember them.
-    let mut last_execute: Option<(String, Vec<u8>)> = None;
+    let mut last_execute: Option<(String, Vec<wire::BindType>)> = None;
     // OCI keys its client-side statement cache off the cursor id the server
     // reports; reusing one id for two different statements corrupts that cache
     // (segfault in the OCI library). Hand out a fresh id per Execute, starting
@@ -1674,12 +1677,12 @@ async fn handle_connection<R: AsyncRuntime>(
     // sequence byte it also used on that statement's original `0x5E` Execute.
     // Map that seq -> (SQL, bind datatypes) so a re-execute resolves to the
     // right statement even when another statement ran in between.
-    let mut oci_seq_to_sql: FifoCache<u8, (String, Vec<u8>)> =
+    let mut oci_seq_to_sql: FifoCache<u8, (String, Vec<wire::BindType>)> =
         FifoCache::new(config.max_cached_statements);
     // Reverse of `oci_cursor_ids`: the SQL + bind datatypes for a server cursor
     // id, so a `0x04` / `0x4e` that names its cursor resolves exactly (the seq
     // byte is unreliable — a re-execute after other calls uses a fresh seq).
-    let mut oci_id_to_sql: FifoCache<u16, (String, Vec<u8>)> =
+    let mut oci_id_to_sql: FifoCache<u16, (String, Vec<wire::BindType>)> =
         FifoCache::new(config.max_cached_statements);
     // Running total of rows handed to an OCI client for the current cursor
     // (Execute reply + every Fetch since); its end-of-call echoes this.
@@ -1790,12 +1793,12 @@ async fn handle_connection<R: AsyncRuntime>(
                     // client now says how it wants them and takes rows.
                     if func_code == 0x5E
                         && !oci_dialect
-                        && !newer_describe_framing
+                        && (!newer_describe_framing || jdbc_lobs)
                         && let Some(define) = crate::lob::parse_define_request(&payload)
                         && let Some(entry) = cursors.get_mut(&define.cursor_id)
                         && crate::lob::has_lob_columns(entry.cursor.columns())
                     {
-                        entry.lob_inline = define.inline_columns();
+                        entry.lob_cells = define.cells(jdbc_lobs);
                         let batch = match define.prefetch {
                             0 => 100,
                             rows => (rows as usize).min(50_000),
@@ -1809,7 +1812,12 @@ async fn handle_connection<R: AsyncRuntime>(
                             batch,
                             config.max_pending_output_bytes,
                             response_completion,
-                            crate::lob::RowsReply::Define,
+                            lob_framing(
+                                jdbc_lobs,
+                                crate::lob::RowsReply::Define,
+                                define.cursor_id,
+                                req_seq,
+                            ),
                             req_seq,
                         )
                         .await?;
@@ -2265,7 +2273,7 @@ async fn handle_connection<R: AsyncRuntime>(
                             // thin clients either redefine the columns (and
                             // would discard rows sent now) or fetch next.
                             if crate::lob::has_lob_columns(cur.columns()) {
-                                if oci_dialect || newer_describe_framing {
+                                if oci_dialect || (newer_describe_framing && !jdbc_lobs) {
                                     cur.finish().await;
                                     write_error_response(
                                         &mut tns,
@@ -2298,7 +2306,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                         cursor: cur,
                                         statement_seq,
                                         refcursor: false,
-                                        lob_inline: Vec::new(),
+                                        lob_cells: Vec::new(),
                                     },
                                 );
                                 continue;
@@ -2384,7 +2392,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                                 cursor: cur,
                                                 statement_seq,
                                                 refcursor: false,
-                                                lob_inline: Vec::new(),
+                                                lob_cells: Vec::new(),
                                             },
                                         );
                                     } else {
@@ -2537,7 +2545,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                         cursor: BufferedCursor::new(cur),
                                         statement_seq,
                                         refcursor: true,
-                                        lob_inline: Vec::new(),
+                                        lob_cells: Vec::new(),
                                     },
                                 );
                             }
@@ -2596,7 +2604,12 @@ async fn handle_connection<R: AsyncRuntime>(
                                 batch,
                                 config.max_pending_output_bytes,
                                 response_completion,
-                                crate::lob::RowsReply::Fetch,
+                                lob_framing(
+                                    jdbc_lobs,
+                                    crate::lob::RowsReply::Fetch,
+                                    fetch_cid,
+                                    req_seq,
+                                ),
                                 req_seq,
                             )
                             .await?;
@@ -2792,10 +2805,18 @@ async fn handle_connection<R: AsyncRuntime>(
                 } else if msg_type == 0x03
                     && func_code == crate::lob::LOB_FUNCTION
                     && !oci_dialect
-                    && !newer_describe_framing
+                    && (!newer_describe_framing || jdbc_lobs)
                 {
+                    // ojdbc 11 also sends function 0x60 as a session-state call
+                    // at close; it does not parse as a LOB operation and is
+                    // answered with the error frame below, as before.
                     let answered = crate::lob::parse_lob_request(&payload).and_then(|request| {
-                        crate::lob::answer_lob_request(&request, &lobs, response_completion)
+                        crate::lob::answer_lob_request(
+                            &request,
+                            &lobs,
+                            response_completion,
+                            jdbc_lobs.then_some(req_seq),
+                        )
                     });
                     match answered {
                         Ok(response) => tns.write_packet(PacketType::Data, &response).await?,
@@ -2923,6 +2944,20 @@ async fn handle_connection<R: AsyncRuntime>(
 /// Pull one batch from a LOB cursor and send it, locators in place of LOB
 /// content. Returns whether the cursor stays open.
 #[allow(clippy::too_many_arguments)]
+/// The framing of a LOB batch for the connected client.
+fn lob_framing(
+    jdbc: bool,
+    reply: crate::lob::RowsReply,
+    cursor_id: u16,
+    req_seq: u8,
+) -> crate::lob::LobFraming {
+    if jdbc {
+        crate::lob::LobFraming::Jdbc { cursor_id, req_seq }
+    } else {
+        crate::lob::LobFraming::Thin(reply)
+    }
+}
+
 async fn serve_lob_batch<R: AsyncRuntime>(
     tns: &mut TnsStream<R>,
     session: &dyn crate::contract::BackendSession,
@@ -2932,7 +2967,7 @@ async fn serve_lob_batch<R: AsyncRuntime>(
     batch: usize,
     budget: usize,
     response_completion: bool,
-    reply: crate::lob::RowsReply,
+    framing: crate::lob::LobFraming,
     req_seq: u8,
 ) -> Result<bool> {
     // The store holds content until it is read, so it counts like pending
@@ -2948,11 +2983,11 @@ async fn serve_lob_batch<R: AsyncRuntime>(
             let response = crate::lob::build_rows_response(
                 entry.cursor.columns(),
                 rows,
-                &entry.lob_inline,
+                &entry.lob_cells,
                 lobs,
                 more,
                 response_completion,
-                reply,
+                framing,
             );
             tns.write_packet(PacketType::Data, &response).await?;
             hooks.emit(crate::events::ServerEvent::Fetch {
@@ -2964,13 +2999,14 @@ async fn serve_lob_batch<R: AsyncRuntime>(
         }
         Err(e) => {
             let (code, message, error_pos) = oracle_error_for_pos(&e);
-            // Only the compact thin dialect reaches a LOB cursor.
+            // Only compact thin and ojdbc reach a LOB cursor.
+            let jdbc = matches!(framing, crate::lob::LobFraming::Jdbc { .. });
             write_error_response(
                 tns,
                 hooks,
                 false,
                 response_completion,
-                false,
+                jdbc,
                 code,
                 &message,
                 error_pos,
