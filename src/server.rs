@@ -2554,7 +2554,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                     wire::DmlKind::of(&execute.sql),
                                 )
                             } else if newer_describe_framing {
-                                wire::build_dml_response_jdbc(rows_affected, req_seq)
+                                wire::build_dml_response_jdbc(rows_affected, req_seq, if is_ddl { 0 } else { cursor_id })
                             } else {
                                 build_dml_response(rows_affected)
                             };
@@ -2651,6 +2651,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                 &wire_outputs,
                                 newer_describe_framing,
                                 req_seq,
+                                cursor_id,
                             );
                             tns.write_packet(PacketType::Data, &response).await?;
                             drop(wire_outputs);
@@ -2888,7 +2889,7 @@ async fn handle_connection<R: AsyncRuntime>(
                         let _ = tns
                             .write_packet(
                                 PacketType::Data,
-                                &wire::build_dml_response_jdbc(0, req_seq),
+                                &wire::build_dml_response_jdbc(0, req_seq, 0),
                             )
                             .await;
                     }
@@ -2912,7 +2913,7 @@ async fn handle_connection<R: AsyncRuntime>(
                             let resp = if oci_dialect {
                                 wire::build_txn_response_oci()
                             } else if newer_describe_framing {
-                                wire::build_dml_response_jdbc(0, req_seq)
+                                wire::build_dml_response_jdbc(0, req_seq, 0)
                             } else {
                                 wire::build_dml_response(0)
                             };
@@ -2985,7 +2986,7 @@ async fn handle_connection<R: AsyncRuntime>(
                     match crate::ttc::FunctionCode::from_u8(func_code).dispatch() {
                         crate::ttc::Dispatch::NoOp => {
                             let resp = if newer_describe_framing {
-                                wire::build_dml_response_jdbc(0, req_seq)
+                                wire::build_dml_response_jdbc(0, req_seq, 0)
                             } else {
                                 wire::build_dml_response(0)
                             };

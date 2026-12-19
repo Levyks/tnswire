@@ -2539,6 +2539,7 @@ fn decode_bind_value(bind_type: impl Into<BindType>, raw: Option<Vec<u8>>) -> Re
         // is how ojdbc sends `setNull` for BLOB and RAW.
         23 if raw.is_empty() => Ok(BindValue::Null),
         23 | 24 => Ok(BindValue::Bytes(raw)),
+        112 | 113 if raw.is_empty() => Ok(BindValue::Null),
         112 | 113 if raw.len() == 40 && raw.starts_with(&[0, 38]) => Ok(BindValue::Bytes(raw)),
         113 => Ok(BindValue::Bytes(raw)),
         112 => String::from_utf8(raw)
@@ -3655,6 +3656,7 @@ pub fn build_plsql_response(
     outputs: &[(usize, PlsqlOutWire<'_>)],
     newer_describe_framing: bool,
     req_seq: u8,
+    cursor_id: u16,
 ) -> Bytes {
     const TNS_MSG_TYPE_IO_VECTOR: u8 = 0x0b;
     const TNS_MSG_TYPE_ROW_DATA: u8 = 0x07;
@@ -3725,7 +3727,7 @@ pub fn build_plsql_response(
     buf.write_ub2(3); // al8o4l count — ojdbc reads [0..2] unconditionally
     buf.write_ub4(0); // [0] out-SCN low bits
     buf.write_ub4(0); // [1] out-SCN high bits
-    buf.write_ub4(0); // [2] cursor id of the block statement itself
+    buf.write_ub4(cursor_id as u32); // cursor id of the block statement
     buf.write_ub2(0); // al8txl bytes
     buf.write_ub2(0); // key/value pair count
     if newer_describe_framing {
@@ -3741,7 +3743,7 @@ pub fn build_plsql_response(
 
     // --- End of call + end of response ---
     if newer_describe_framing {
-        write_end_of_call_jdbc(&mut buf, 0, None, 0, false, req_seq, 0, 0);
+        write_end_of_call_jdbc(&mut buf, 0, None, 0, false, req_seq, cursor_id, 0);
     } else {
         write_end_of_call_ext(&mut buf, 0, None, 0, false, true, 0);
         buf.write_u8(TTC_MSG_END_OF_RESPONSE);
@@ -4027,10 +4029,10 @@ pub fn build_returning_response(
 
 /// DML/DDL acknowledgement for ojdbc thin: the `0x04` end-of-call carries the
 /// affected-row count and needs no trailing STATUS.
-pub fn build_dml_response_jdbc(rows_affected: u64, req_seq: u8) -> Bytes {
+pub fn build_dml_response_jdbc(rows_affected: u64, req_seq: u8, cursor_id: u16) -> Bytes {
     let mut buf = WriteBuffer::new();
     buf.write_u16_be(0); // data flags
-    write_end_of_call_jdbc(&mut buf, 0, None, rows_affected, false, req_seq, 0, 0);
+    write_end_of_call_jdbc(&mut buf, 0, None, rows_affected, false, req_seq, cursor_id, 0);
     buf.freeze()
 }
 
@@ -5631,6 +5633,9 @@ mod tests {
 
     #[test]
     fn an_empty_raw_bind_is_null() {
+        for ty in [112, 113] {
+            assert_eq!(super::decode_bind_value(ty, Some(Vec::new())).unwrap(), BindValue::Null);
+        }
         assert_eq!(super::decode_bind_value(2, Some(Vec::new())).unwrap(), BindValue::Null);
         assert!(super::decode_bind_value(2, Some(vec![0xc1, 0xff])).is_err());
         assert_eq!(
