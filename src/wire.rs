@@ -3014,7 +3014,7 @@ pub fn build_query_response_oci_ex(
             match value {
                 Some(bytes) => {
                     buf.write_u8(bytes.len() as u8);
-                    buf.write_bytes(&bytes);
+                    buf.write_bytes(bytes);
                 }
                 None => buf.write_u8(0x00), // NULL = zero length
             }
@@ -3366,7 +3366,7 @@ pub fn build_fetch_response_oci(
                 match row.get(i) {
                     Some(v) => {
                         buf.write_u8(v.len() as u8);
-                        buf.write_bytes(&v);
+                        buf.write_bytes(v);
                     }
                     None => buf.write_u8(0x00),
                 }

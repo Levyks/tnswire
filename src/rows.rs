@@ -189,7 +189,8 @@ mod tests {
         assert_eq!(first.get(1), None);
         assert_eq!(first.get(7), None);
         assert_eq!(first.cost(), 4);
-        assert_eq!(batch.cost(), 4 + 4 + 0);
+        // Two cells of the first row, one of the second, none of the third.
+        assert_eq!(batch.cost(), 8);
         assert_eq!(batch.row(1).iter().collect::<Vec<_>>(), [Some(&b"xyz"[..])]);
         assert!(batch.row(2).is_empty());
         let copied: RowBatch = vec![

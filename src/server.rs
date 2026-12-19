@@ -1731,12 +1731,11 @@ async fn handle_connection<R: AsyncRuntime>(
         if req.packet_type == PacketType::Data
             && !oci_dialect
             && let Some(sql_len) = wire::execute_declared_sql_len(&req.payload)
+            && req.payload.len() >= sql_len
         {
-            if req.payload.len() >= sql_len {
-                match wire::parse_execute_request(&req.payload) {
-                    Err(Error::BufferUnderflow { .. }) => {}
-                    parsed => preparsed_execute = Some(parsed),
-                }
+            match wire::parse_execute_request(&req.payload) {
+                Err(Error::BufferUnderflow { .. }) => {}
+                parsed => preparsed_execute = Some(parsed),
             }
         }
         if preparsed_execute.is_none()
