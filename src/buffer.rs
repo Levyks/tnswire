@@ -42,15 +42,14 @@ impl<'a> ReadBuffer<'a> {
                 limit: max_items as u64,
             });
         }
-        if min_bytes_per_item > 0 {
-            let max_by_bytes = available / min_bytes_per_item;
-            if declared > max_by_bytes {
-                return Err(Error::InvalidCount {
-                    what,
-                    declared: declared as u64,
-                    limit: max_by_bytes as u64,
-                });
-            }
+        if let Some(max_by_bytes) = available.checked_div(min_bytes_per_item)
+            && declared > max_by_bytes
+        {
+            return Err(Error::InvalidCount {
+                what,
+                declared: declared as u64,
+                limit: max_by_bytes as u64,
+            });
         }
         Self::checked_capacity(declared, item_size, what)
     }
@@ -73,11 +72,7 @@ impl<'a> ReadBuffer<'a> {
                 limit: max_items as u64,
             });
         }
-        let by_bytes = if min_bytes_per_item == 0 {
-            declared
-        } else {
-            available / min_bytes_per_item
-        };
+        let by_bytes = available.checked_div(min_bytes_per_item).unwrap_or(declared);
         Self::checked_capacity(declared.min(by_bytes), item_size, what)
     }
 

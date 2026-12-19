@@ -1565,14 +1565,11 @@ async fn handle_connection<R: AsyncRuntime>(
         // never runs; a failed task rejects the login.
         let password = recovered_password.take().unwrap_or_else(|| Zeroing(Vec::new()));
         let verification = std::sync::Arc::clone(verification);
-        let proof = match tns
+        let proof = tns
             .runtime()
             .spawn_blocking(move || verification.verify(&password.0))
             .await
-        {
-            Ok(proof) => proof,
-            Err(_) => None,
-        };
+            .unwrap_or_default();
         match proof {
             Some(proof) => auth_proof = Some(proof),
             None => {
@@ -3001,6 +2998,9 @@ fn lob_framing(
     }
 }
 
+// The LOB batch reply needs the connection, the session, the cursor entry,
+// the framing choices and the store together.
+#[allow(clippy::too_many_arguments)]
 async fn serve_lob_batch<R: AsyncRuntime>(
     tns: &mut TnsStream<R>,
     session: &dyn crate::contract::BackendSession,
