@@ -1676,7 +1676,11 @@ async fn handle_connection<R: AsyncRuntime>(
     // The Oracle SQL text + bind datatype list of the statement last prepared on
     // this session's cursor. `REEXECUTE` / `REEXECUTE_AND_FETCH` re-run it
     // without re-sending either, so the server has to remember them.
-    let mut last_execute: Option<(String, Vec<wire::BindType>)> = None;
+    // The statements a re-execute can name, shared between the maps below:
+    // a client re-running one statement adds no copies of it.
+    let mut last_execute: Option<Arc<(String, Vec<wire::BindType>)>> = None;
+    // One cancellation token per connection, armed for each request.
+    let request_cancel = crate::contract::CancelToken::new();
     // OCI keys its client-side statement cache off the cursor id the server
     // reports; reusing one id for two different statements corrupts that cache
     // (segfault in the OCI library). Hand out a fresh id per Execute, starting
@@ -1692,12 +1696,12 @@ async fn handle_connection<R: AsyncRuntime>(
     // sequence byte it also used on that statement's original `0x5E` Execute.
     // Map that seq -> (SQL, bind datatypes) so a re-execute resolves to the
     // right statement even when another statement ran in between.
-    let mut oci_seq_to_sql: FifoCache<u8, (String, Vec<wire::BindType>)> =
+    let mut oci_seq_to_sql: FifoCache<u8, Arc<(String, Vec<wire::BindType>)>> =
         FifoCache::new(config.max_cached_statements);
     // Reverse of `oci_cursor_ids`: the SQL + bind datatypes for a server cursor
     // id, so a `0x04` / `0x4e` that names its cursor resolves exactly (the seq
     // byte is unreliable — a re-execute after other calls uses a fresh seq).
-    let mut oci_id_to_sql: FifoCache<u16, (String, Vec<wire::BindType>)> =
+    let mut oci_id_to_sql: FifoCache<u16, Arc<(String, Vec<wire::BindType>)>> =
         FifoCache::new(config.max_cached_statements);
     // Running total of rows handed to an OCI client for the current cursor
     // (Execute reply + every Fetch since); its end-of-call echoes this.
@@ -1943,7 +1947,8 @@ async fn handle_connection<R: AsyncRuntime>(
                             // (fresh) bind descriptors it still carries.
                             let hint = wire::parse_reparse_cursor_id_oci(&payload)
                                 .and_then(|id| oci_id_to_sql.get(&id))
-                                .or(last_execute.as_ref());
+                                .or(last_execute.as_ref())
+                                .map(|entry| &**entry);
                             match hint {
                                 Some((sql, types)) => {
                                     wire::parse_reexecute_request_oci_ex(&payload, sql, types, true)
@@ -1961,7 +1966,8 @@ async fn handle_connection<R: AsyncRuntime>(
                             Ok(_) | Err(_) if wire::execute_frame_has_no_sql(&payload) => {
                                 let hint = wire::parse_execute_cursor_id(&payload)
                                     .and_then(|id| oci_id_to_sql.get(&id))
-                                    .or(last_execute.as_ref());
+                                    .or(last_execute.as_ref())
+                                .map(|entry| &**entry);
                                 match hint {
                                     Some((sql, types)) => {
                                         wire::parse_execute_values_scan(&payload, sql, types)
@@ -2003,10 +2009,12 @@ async fn handle_connection<R: AsyncRuntime>(
                                 .and_then(|id| oci_id_to_sql.get(&id))
                                 .or_else(|| oci_seq_to_sql.get(&req_seq))
                                 .or(last_execute.as_ref())
+                                .map(|entry| &**entry)
                         } else {
                             wire::parse_reexecute_cursor_id(&payload)
                                 .and_then(|id| oci_id_to_sql.get(&id))
                                 .or(last_execute.as_ref())
+                                .map(|entry| &**entry)
                         };
                         if std::env::var("TNSWIRE_OCI_DEBUG").is_ok() {
                             eprintln!(
@@ -2116,9 +2124,16 @@ async fn handle_connection<R: AsyncRuntime>(
                         }
                     }
                     if func_code == 0x5E && !execute.sql.is_empty() {
-                        last_execute = Some((execute.sql.clone(), execute.bind_types.clone()));
-                        oci_seq_to_sql
-                            .insert(req_seq, (execute.sql.clone(), execute.bind_types.clone()));
+                        let entry = match &last_execute {
+                            Some(last)
+                                if last.0 == execute.sql && last.1 == execute.bind_types =>
+                            {
+                                Arc::clone(last)
+                            }
+                            _ => Arc::new((execute.sql.clone(), execute.bind_types.clone())),
+                        };
+                        last_execute = Some(Arc::clone(&entry));
+                        oci_seq_to_sql.insert(req_seq, Arc::clone(&entry));
                         if oci_dialect || newer_describe_framing {
                             cursor_id = match oci_cursor_ids.get(&execute.sql) {
                                 Some(id) => *id,
@@ -2129,15 +2144,9 @@ async fn handle_connection<R: AsyncRuntime>(
                                     id
                                 }
                             };
-                            oci_id_to_sql.insert(
-                                cursor_id,
-                                (execute.sql.clone(), execute.bind_types.clone()),
-                            );
+                            oci_id_to_sql.insert(cursor_id, Arc::clone(&entry));
                         } else {
-                            oci_id_to_sql.insert(
-                                cursor_id,
-                                (execute.sql.clone(), execute.bind_types.clone()),
-                            );
+                            oci_id_to_sql.insert(cursor_id, Arc::clone(&entry));
                         }
                     }
 
@@ -2213,8 +2222,9 @@ async fn handle_connection<R: AsyncRuntime>(
                     // SQL, many value rows. Input values are client-order,
                     // which is slot order for every well-formed driver shape.
                     let is_batch = execute.num_iters > 1 && execute.bind_rows.len() > 1;
-                    let cancel = crate::contract::CancelToken::new();
-                    cancel.arm();
+                    // Each arm starts a generation no earlier cancellation reaches.
+                    request_cancel.arm();
+                    let cancel = request_cancel.clone();
                     let request = crate::contract::Request {
                         statement: statement.as_ref(),
                         input: if is_batch {
@@ -3236,14 +3246,10 @@ async fn write_error_response<R: AsyncRuntime>(
 }
 
 fn is_ddl_statement(sql: &str) -> bool {
-    matches!(
-        sql.split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase()
-            .as_str(),
-        "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "COMMENT" | "REFRESH"
-    )
+    let first = sql.split_whitespace().next().unwrap_or_default();
+    ["CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "COMMENT", "REFRESH"]
+        .iter()
+        .any(|keyword| first.eq_ignore_ascii_case(keyword))
 }
 
 #[cfg(test)]
