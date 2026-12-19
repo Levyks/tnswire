@@ -18,6 +18,16 @@ impl RowBatch {
         Self::default()
     }
 
+    /// Room for `rows` rows of `cells` cells in all and `bytes` of values,
+    /// so a batch of that size is built without growing.
+    pub fn with_capacity(rows: usize, cells: usize, bytes: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(bytes),
+            cells: Vec::with_capacity(cells),
+            row_ends: Vec::with_capacity(rows),
+        }
+    }
+
     /// Rows ended so far.
     pub fn len(&self) -> usize {
         self.row_ends.len()
