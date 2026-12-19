@@ -154,22 +154,50 @@ fn unimplemented_detail(code: u8) -> &'static str {
 /// backend without them) are the backend implementor's business: reject them
 /// inside `translate` / the execute methods with [`crate::error::Error::Ora`].
 pub fn reject_unsupported_sql(sql: &str) -> Option<(u32, &'static str)> {
-    let up = sql.to_ascii_uppercase();
-    let compact: String = up.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.contains("PIPELINED") {
+    let has = |needle: &str| compact_contains(sql, needle.as_bytes());
+    if has("PIPELINED") {
         return Some((3001, "pipelined functions are not implemented"));
     }
-    if compact.contains("BULK COLLECT") || compact.contains(" FORALL ") {
+    if has("BULK COLLECT") || has(" FORALL ") {
         return Some((3001, "BULK COLLECT / FORALL is not implemented"));
     }
-    if compact.contains("DBMS_LOB.READ")
-        || compact.contains("DBMS_LOB.WRITE")
-        || compact.contains("DBMS_LOB.OPEN")
-        || compact.contains("DBMS_LOB.CLOSE")
+    if has("DBMS_LOB.READ")
+        || has("DBMS_LOB.WRITE")
+        || has("DBMS_LOB.OPEN")
+        || has("DBMS_LOB.CLOSE")
     {
         return Some((22275, "LOB locators are not supported"));
     }
     None
+}
+
+/// Whether `sql`, uppercased ASCII with each whitespace run made one space and
+/// the ends trimmed, contains the uppercase ASCII `needle`. Runs on every
+/// statement, so it walks the text in place instead of building that copy.
+fn compact_contains(sql: &str, needle: &[u8]) -> bool {
+    let compact = || {
+        sql.split_whitespace()
+            .enumerate()
+            .flat_map(|(index, word)| {
+                (index > 0)
+                    .then_some(b' ')
+                    .into_iter()
+                    .chain(word.bytes().map(|byte| byte.to_ascii_uppercase()))
+            })
+    };
+    let mut start = compact();
+    loop {
+        let mut candidate = start.clone();
+        if needle
+            .iter()
+            .all(|expected| candidate.next() == Some(*expected))
+        {
+            return true;
+        }
+        if start.next().is_none() {
+            return false;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -210,6 +238,19 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn rejection_ignores_case_and_whitespace_runs() {
+        assert!(reject_unsupported_sql("select x bulk\n\t collect into y").is_some());
+        assert!(reject_unsupported_sql("begin  forall\ti in 1..2 x; end;").is_some());
+        // ` FORALL ` needs a word before it, as in the collapsed text.
+        assert!(reject_unsupported_sql("FORALL i IN 1..2").is_none());
+        assert!(reject_unsupported_sql("x FORALLY").is_none());
+        assert!(reject_unsupported_sql("f() pipelined").is_some());
+        assert!(reject_unsupported_sql("  dbms_lob.read(l)").is_some());
+        assert!(reject_unsupported_sql("bulk").is_none());
+        assert!(reject_unsupported_sql("").is_none());
     }
 
     #[test]

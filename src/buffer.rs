@@ -13,12 +13,14 @@ pub const NULL_INDICATOR: u8 = 255;
 const MAX_RETAINED_ALLOCATION: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
-pub struct ReadBuffer {
-    data: Bytes,
+/// A cursor over a received payload. It borrows the payload, so parsing a
+/// message copies only the fields it keeps.
+pub struct ReadBuffer<'a> {
+    data: &'a [u8],
     pos: usize,
 }
 
-impl ReadBuffer {
+impl<'a> ReadBuffer<'a> {
     /// Validate a client-declared item count before reserving a container.
     /// Rejects counts above the protocol limit, counts that cannot fit in the
     /// available bytes at `min_bytes_per_item`, and capacities whose
@@ -96,15 +98,8 @@ impl ReadBuffer {
         }
         Ok(count)
     }
-    pub fn new(data: Bytes) -> Self {
+    pub fn from_slice(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
-    }
-
-    pub fn from_slice(data: &[u8]) -> Self {
-        Self {
-            data: Bytes::copy_from_slice(data),
-            pos: 0,
-        }
     }
 
     pub fn remaining(&self) -> usize {
@@ -180,9 +175,9 @@ impl ReadBuffer {
         Ok(u64::from_be_bytes(bytes))
     }
 
-    pub fn read_bytes(&mut self, n: usize) -> Result<Bytes> {
+    pub fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         self.ensure_remaining(n)?;
-        let v = self.data.slice(self.pos..self.pos + n);
+        let v = &self.data[self.pos..self.pos + n];
         self.pos += n;
         Ok(v)
     }

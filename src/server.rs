@@ -1705,12 +1705,27 @@ async fn handle_connection<R: AsyncRuntime>(
         // An Execute whose declared SQL is longer than what arrived: ojdbc
         // sends a long statement as a short header packet followed by the SQL
         // in further packets. Read until the declared text can be present.
+        // The structural parse that proves a frame complete is the statement's
+        // parse too: it is kept for the execute below while the payload is
+        // this packet's own.
+        let mut preparsed_execute = None;
         if req.packet_type == PacketType::Data
             && !oci_dialect
-            && wire::execute_declared_sql_len(&req.payload).is_some()
+            && let Some(sql_len) = wire::execute_declared_sql_len(&req.payload)
+        {
+            if req.payload.len() >= sql_len {
+                match wire::parse_execute_request(&req.payload) {
+                    Err(Error::BufferUnderflow { .. }) => {}
+                    parsed => preparsed_execute = Some(parsed),
+                }
+            }
+        }
+        if preparsed_execute.is_none()
+            && req.packet_type == PacketType::Data
+            && !oci_dialect
+            && let Some(sql_len) = wire::execute_declared_sql_len(&req.payload)
         {
             let mut whole = req.payload.to_vec();
-            let sql_len = wire::execute_declared_sql_len(&req.payload).unwrap_or(0);
             while whole.len() < sql_len
                 && tns
                     .append_continuation(&mut whole, std::time::Duration::from_secs(5))
@@ -1922,7 +1937,11 @@ async fn handle_connection<R: AsyncRuntime>(
                             }
                         })
                     } else if func_code == 0x5E {
-                        match wire::parse_execute_request(&payload) {
+                        let parsed = match (preparsed_execute.take(), &payload) {
+                            (Some(parsed), std::borrow::Cow::Borrowed(_)) => parsed,
+                            _ => wire::parse_execute_request(&payload),
+                        };
+                        match parsed {
                             Ok(req) if !req.sql.is_empty() => Ok(req),
                             Ok(_) | Err(_) if wire::execute_frame_has_no_sql(&payload) => {
                                 let hint = wire::parse_execute_cursor_id(&payload)

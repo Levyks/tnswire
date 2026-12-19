@@ -2601,7 +2601,15 @@ fn decode_oracle_number(raw: &[u8]) -> Result<String> {
     } else {
         mantissa
     };
-    let mut digits = Vec::with_capacity(mantissa.len() * 2);
+    // At most two digits per mantissa byte, kept on the stack: a NUMBER has
+    // at most 20 mantissa bytes, and longer input is rejected below.
+    let mut digits = [0u8; 64];
+    let mut count = 0usize;
+    if mantissa.len() * 2 > digits.len() {
+        return Err(Error::DataConversionError(
+            "invalid Oracle NUMBER bind".into(),
+        ));
+    }
     for (index, byte) in mantissa.iter().enumerate() {
         let pair = if positive {
             byte.wrapping_sub(1)
@@ -2614,46 +2622,42 @@ fn decode_oracle_number(raw: &[u8]) -> Result<String> {
             ));
         }
         let high = pair / 10;
-        if high == 0 && digits.is_empty() {
+        if high == 0 && count == 0 {
             decimal_point -= 1;
         } else {
-            digits.push(high);
+            digits[count] = b'0' + high;
+            count += 1;
         }
         let low = pair % 10;
         if low != 0 || index + 1 < mantissa.len() {
-            digits.push(low);
+            digits[count] = b'0' + low;
+            count += 1;
         }
     }
-    if digits.is_empty() {
+    if count == 0 {
         return Err(Error::DataConversionError(
             "invalid Oracle NUMBER bind".into(),
         ));
     }
-    let digit_string: String = digits.iter().map(|d| char::from(b'0' + d)).collect();
-    let rendered = if decimal_point <= 0 {
-        format!(
-            "0.{}{}",
-            "0".repeat((-decimal_point) as usize),
-            digit_string
-        )
-    } else if decimal_point as usize >= digit_string.len() {
-        format!(
-            "{}{}",
-            digit_string,
-            "0".repeat(decimal_point as usize - digit_string.len())
-        )
+    let digits = std::str::from_utf8(&digits[..count]).expect("ASCII digits");
+    let zeros = |n: usize| std::iter::repeat_n('0', n);
+    let mut rendered = String::with_capacity(count + 3 + decimal_point.unsigned_abs() as usize);
+    if !positive {
+        rendered.push('-');
+    }
+    if decimal_point <= 0 {
+        rendered.push_str("0.");
+        rendered.extend(zeros((-decimal_point) as usize));
+        rendered.push_str(digits);
+    } else if decimal_point as usize >= count {
+        rendered.push_str(digits);
+        rendered.extend(zeros(decimal_point as usize - count));
     } else {
-        format!(
-            "{}.{}",
-            &digit_string[..decimal_point as usize],
-            &digit_string[decimal_point as usize..]
-        )
-    };
-    Ok(if positive {
-        rendered
-    } else {
-        format!("-{rendered}")
-    })
+        rendered.push_str(&digits[..decimal_point as usize]);
+        rendered.push('.');
+        rendered.push_str(&digits[decimal_point as usize..]);
+    }
+    Ok(rendered)
 }
 
 pub fn substitute_bind_values(sql: &str, binds: &[BindValue]) -> Result<String> {
@@ -3261,8 +3265,7 @@ fn build_query_response_inner(
     for row in rows {
         buf.write_u8(0x07); // RowData
         for (i, _col) in columns.iter().enumerate() {
-            let value = row.get(i).cloned().flatten();
-            buf.write_bytes_with_length(value.as_deref());
+            buf.write_bytes_with_length(row.get(i).and_then(|value| value.as_deref()));
         }
     }
 
@@ -4624,27 +4627,26 @@ pub fn encode_oracle_number_i64(value: i64) -> Vec<u8> {
         return vec![0x80];
     }
 
-    let mut decimal = value.unsigned_abs().to_string();
-    if !decimal.len().is_multiple_of(2) {
-        decimal.insert(0, '0');
+    // Base-100 digits, most significant first: at most ten for a u64.
+    let mut magnitude = value.unsigned_abs();
+    let mut reversed = [0u8; 10];
+    let mut count = 0;
+    while magnitude > 0 {
+        reversed[count] = (magnitude % 100) as u8;
+        magnitude /= 100;
+        count += 1;
     }
-    let digits: Vec<u8> = decimal
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[hi, lo]| (hi - b'0') * 10 + (lo - b'0'))
-        .collect();
+    let digits = reversed[..count].iter().rev().copied();
 
     if value > 0 {
-        let mut encoded = Vec::with_capacity(digits.len() + 1);
-        encoded.push(0xC0 + digits.len() as u8);
-        encoded.extend(digits.into_iter().map(|digit| digit + 1));
+        let mut encoded = Vec::with_capacity(count + 1);
+        encoded.push(0xC0 + count as u8);
+        encoded.extend(digits.map(|digit| digit + 1));
         encoded
     } else {
-        let mut encoded = Vec::with_capacity(digits.len() + 2);
-        encoded.push(0x3F - digits.len() as u8);
-        encoded.extend(digits.into_iter().map(|digit| 101 - digit));
+        let mut encoded = Vec::with_capacity(count + 2);
+        encoded.push(0x3F - count as u8);
+        encoded.extend(digits.map(|digit| 101 - digit));
         encoded.push(102);
         encoded
     }
@@ -5254,6 +5256,33 @@ mod tests {
     #[test]
     fn encodes_oracle_number_integers() {
         assert_eq!(encode_oracle_number_i64(0), [0x80]);
+        // Base-100 digits are produced without an intermediate decimal
+        // string; these match that string's encoding, trailing zero pairs
+        // included.
+        let by_text = |value: i64| {
+            let mut decimal = value.unsigned_abs().to_string();
+            if decimal.len() % 2 == 1 {
+                decimal.insert(0, '0');
+            }
+            let digits: Vec<u8> = decimal
+                .as_bytes()
+                .chunks(2)
+                .map(|pair| (pair[0] - b'0') * 10 + (pair[1] - b'0'))
+                .collect();
+            let mut encoded = Vec::new();
+            if value > 0 {
+                encoded.push(0xC0 + digits.len() as u8);
+                encoded.extend(digits.iter().map(|digit| digit + 1));
+            } else {
+                encoded.push(0x3F - digits.len() as u8);
+                encoded.extend(digits.iter().map(|digit| 101 - digit));
+                encoded.push(102);
+            }
+            encoded
+        };
+        for value in [1, -1, 9, 10, 99, 100, -100, 1234, -98765, 1_000_000, i64::MAX, i64::MIN, i64::MIN + 1] {
+            assert_eq!(encode_oracle_number_i64(value), by_text(value), "{value}");
+        }
         assert_eq!(encode_oracle_number_i64(1), [0xC1, 0x02]);
         assert_eq!(encode_oracle_number_i64(123), [0xC2, 0x02, 0x18]);
         assert_eq!(encode_oracle_number_i64(-1), [0x3E, 100, 102]);
@@ -5278,6 +5307,21 @@ mod tests {
             };
             assert_eq!(actual, normalized, "{expected}");
         }
+        for expected in [
+            "0.000123", "123000", "-98765.4321", "1.000001", "99999999999999999999",
+            "-0.1", "100.01", "7",
+        ] {
+            let encoded = encode_oracle_number_decimal(expected).unwrap();
+            assert_eq!(decode_oracle_number(&encoded).unwrap(), expected);
+        }
+        for value in [i64::MIN + 1, -1_000_000, -101, -10, 0, 9, 10, 99, 100, 101, 1_000_000, i64::MAX] {
+            let encoded = encode_oracle_number_i64(value);
+            assert_eq!(decode_oracle_number(&encoded).unwrap(), value.to_string());
+        }
+        // More digits than any NUMBER holds is malformed, not a longer number.
+        let mut oversized = vec![0xC1];
+        oversized.extend(std::iter::repeat_n(2u8, 40));
+        assert!(decode_oracle_number(&oversized).is_err());
     }
 
     #[test]

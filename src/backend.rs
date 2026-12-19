@@ -94,7 +94,7 @@ pub struct QueryResult {
 
 /// How much column-describe fidelity the connected client's TTC describe parser
 /// tolerates. The strict thin drivers accept more than the historical baseline.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DescribeCaps {
     /// Report a declared `NUMBER(p, s)`'s real precision/scale instead of the
     /// `(38, 0)` fallback. Enabled for thin/jdbc/ODP.NET; ODP.NET receives
