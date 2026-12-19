@@ -130,7 +130,11 @@ async fn timeout_with<R: AsyncRuntime, F: Future>(
 /// packet flags), so it is never mistaken for TLS.
 pub fn looks_like_tls_client_hello(prefix: [u8; 6]) -> bool {
     let record_len = u16::from_be_bytes([prefix[3], prefix[4]]);
-    prefix[0] == 0x16 && prefix[1] == 0x03 && prefix[2] <= 0x04 && record_len != 0 && prefix[5] == 0x01
+    prefix[0] == 0x16
+        && prefix[1] == 0x03
+        && prefix[2] <= 0x04
+        && record_len != 0
+        && prefix[5] == 0x01
 }
 
 /// Called after each write to the peer with the time it took, including any
@@ -576,10 +580,10 @@ impl<R: AsyncRuntime> TnsStream<R> {
         // single large packet fine, so only split for OCI.)
         const OCI_MAX_PACKET: usize = 8111;
         const OCI_CHUNK: usize = OCI_MAX_PACKET - 8 - 2; // 8101 message bytes
-        if self.oci_client
-            && packet_type == PacketType::Data
+        if packet_type == PacketType::Data
             && payload.len() > 2
-            && 8 + payload.len() > OCI_MAX_PACKET
+            && ((self.oci_client && 8 + payload.len() > OCI_MAX_PACKET)
+                || 8 + payload.len() > u16::MAX as usize)
         {
             // Frame every SDU packet into ONE contiguous buffer and issue a
             // single `write_all` + `flush`. A large fetch reply can split into
@@ -888,15 +892,15 @@ mod tests {
     use super::TnsStream;
     use super::{SduMode, packet_length};
     #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
-    use futures_io::{AsyncRead, AsyncWrite};
-    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
-    use std::pin::Pin;
-    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
     use crate::error::Error;
     #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
     use crate::runtime::{AsyncRuntime, AsyncTcpListener};
     #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    use futures_io::{AsyncRead, AsyncWrite};
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
     use futures_util::io::AsyncWriteExt;
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    use std::pin::Pin;
     #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
     use std::time::Duration;
 

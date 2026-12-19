@@ -15,8 +15,8 @@ use std::collections::{HashMap, VecDeque};
 use bytes::Bytes;
 
 use crate::buffer::{ReadBuffer, WriteBuffer};
-use crate::rows::RowBatch;
 use crate::error::{Error, Result};
+use crate::rows::RowBatch;
 use crate::wire::{self, ColumnMeta};
 
 /// TTC function code of the LOB operation RPC.
@@ -26,6 +26,9 @@ const EXEC_OPTION_DEFINE: u32 = 0x10;
 
 const OP_GET_LENGTH: u32 = 0x0001;
 const OP_READ: u32 = 0x0002;
+const OP_WRITE: u32 = 0x0040;
+const OP_CREATE_TEMP: u32 = 0x0110;
+const OP_FREE_TEMP: u32 = 0x0111;
 const OP_GET_CHUNK_SIZE: u32 = 0x4000;
 const OP_OPEN: u32 = 0x8000;
 const OP_CLOSE: u32 = 0x1_0000;
@@ -174,8 +177,13 @@ pub struct LobStore {
     max_bytes: usize,
     bytes: usize,
     next_id: u64,
+    session_nonce: u64,
     entries: HashMap<u64, LobEntry>,
     order: VecDeque<u64>,
+    // Temporary locators are pinned until freed or the session ends. Their
+    // independent budget prevents read-locator eviction from destroying binds.
+    temps: HashMap<u64, (JdbcLob, LobEntry)>,
+    temp_bytes: usize,
 }
 
 impl LobStore {
@@ -184,8 +192,11 @@ impl LobStore {
             max_bytes,
             bytes: 0,
             next_id: 0,
+            session_nonce: rand::random(),
             entries: HashMap::new(),
             order: VecDeque::new(),
+            temps: HashMap::new(),
+            temp_bytes: 0,
         }
     }
 
@@ -234,15 +245,145 @@ impl LobStore {
         }
         locator[16..24].copy_from_slice(&id.to_be_bytes());
         locator[24..28].copy_from_slice(LOCATOR_MAGIC);
+        locator[28..36].copy_from_slice(&self.session_nonce.to_be_bytes());
         locator
     }
 
     fn get(&self, locator: &[u8]) -> Option<&LobEntry> {
-        if locator.len() != LOCATOR_LEN || &locator[24..28] != LOCATOR_MAGIC {
+        if locator.len() != LOCATOR_LEN
+            || &locator[24..28] != LOCATOR_MAGIC
+            || locator[28..36] != self.session_nonce.to_be_bytes()
+        {
             return None;
         }
         let id = u64::from_be_bytes(locator[16..24].try_into().ok()?);
-        self.entries.get(&id)
+        self.entries
+            .get(&id)
+            .or_else(|| self.temps.get(&id).map(|(_, entry)| entry))
+    }
+
+    fn temp_id(&self, locator: &[u8]) -> Option<u64> {
+        (locator.len() == LOCATOR_LEN && &locator[24..28] == LOCATOR_MAGIC
+            && locator[28..36] == self.session_nonce.to_be_bytes())
+            .then(|| u64::from_be_bytes(locator[16..24].try_into().unwrap()))
+    }
+
+    fn create_temp(&mut self, kind: JdbcLob) -> Result<Vec<u8>> {
+        // Empty locators still consume a slot. Bound their count as well as
+        // their contents so an idle connection cannot exhaust memory.
+        if self.temps.len() >= 4096 {
+            return Err(Error::ora(4030, "temporary LOB limit exceeded"));
+        }
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| Error::ora(4030, "LOB locator limit exceeded"))?;
+        let id = self.next_id;
+        self.temps.insert(
+            id,
+            (
+                kind,
+                LobEntry {
+                    data: Vec::new(),
+                    encoding: if kind == JdbcLob::Blob {
+                        Encoding::Binary
+                    } else {
+                        Encoding::Utf16
+                    },
+                },
+            ),
+        );
+        let mut locator = vec![0; LOCATOR_LEN];
+        locator[1] = (LOCATOR_LEN - 2) as u8;
+        locator[3] = if kind == JdbcLob::Nclob { 3 } else { 1 };
+        locator[4..8].copy_from_slice(match kind {
+            JdbcLob::Clob => &[0x82, 0x08, 0x80, 0x03],
+            JdbcLob::Nclob => &[0x84, 0x48, 0x00, 0x03],
+            JdbcLob::Blob => &[0x81, 0x08, 0x00, 0x03],
+        });
+        locator[16..24].copy_from_slice(&id.to_be_bytes());
+        locator[24..28].copy_from_slice(LOCATOR_MAGIC);
+        locator[28..36].copy_from_slice(&self.session_nonce.to_be_bytes());
+        Ok(locator)
+    }
+
+    fn write_temp(&mut self, locator: &[u8], offset: u64, data: &[u8]) -> Result<()> {
+        let id =
+            self.temp_id(locator).ok_or_else(|| Error::ora(22275, "invalid temporary LOB"))?;
+        let (_, entry) = self
+            .temps
+            .get_mut(&id)
+            .ok_or_else(|| Error::ora(22275, "invalid temporary LOB"))?;
+        let width = if entry.encoding == Encoding::Utf16 {
+            2
+        } else {
+            1
+        };
+        if offset == 0 || !data.len().is_multiple_of(width) {
+            return Err(Error::ora(22921, "invalid LOB write"));
+        }
+        let start = usize::try_from(offset - 1)
+            .ok()
+            .and_then(|n| n.checked_mul(width))
+            .ok_or_else(|| Error::ora(22921, "invalid LOB offset"))?;
+        if start > entry.data.len() {
+            return Err(Error::ora(22921, "sparse LOB writes are not supported"));
+        }
+        let end = start
+            .checked_add(data.len())
+            .ok_or_else(|| Error::ora(4030, "LOB too large"))?;
+        let growth = end.saturating_sub(entry.data.len());
+        if self.temp_bytes.saturating_add(growth) > self.max_bytes {
+            return Err(Error::ora(4030, "temporary LOB byte limit exceeded"));
+        }
+        if growth > 0 {
+            entry.data.resize(end, 0);
+        }
+        entry.data[start..end].copy_from_slice(data);
+        self.temp_bytes += growth;
+        Ok(())
+    }
+
+    fn free_temp(&mut self, locator: &[u8]) -> Result<()> {
+        let id =
+            self.temp_id(locator).ok_or_else(|| Error::ora(22275, "invalid temporary LOB"))?;
+        let (_, entry) = self
+            .temps
+            .remove(&id)
+            .ok_or_else(|| Error::ora(22275, "invalid temporary LOB"))?;
+        self.temp_bytes -= entry.data.len();
+        Ok(())
+    }
+
+    pub fn resolve_bind(&self, bind: &mut wire::BindValue) -> Result<()> {
+        let wire::BindValue::Bytes(locator) = bind else {
+            return Ok(());
+        };
+        if locator.len() != LOCATOR_LEN || !locator.starts_with(&[0, 38]) {
+            return Ok(());
+        }
+        let entry = self
+            .get(locator)
+            .ok_or_else(|| Error::ora(22922, "nonexistent LOB value"))?;
+        *bind = match entry.encoding {
+            Encoding::Binary => wire::BindValue::Bytes(entry.data.clone()),
+            Encoding::Utf8 { .. } => wire::BindValue::String(
+                String::from_utf8(entry.data.clone())
+                    .map_err(|_| Error::ora(29275, "invalid LOB text"))?,
+            ),
+            Encoding::Utf16 => {
+                let units = entry
+                    .data
+                    .as_chunks::<2>().0.iter()
+                    .map(|v| u16::from_be_bytes([v[0], v[1]]));
+                wire::BindValue::String(
+                    char::decode_utf16(units)
+                        .collect::<std::result::Result<String, _>>()
+                        .map_err(|_| Error::ora(29275, "invalid LOB text"))?,
+                )
+            }
+        };
+        Ok(())
     }
 }
 
@@ -372,8 +513,7 @@ pub fn parse_define_request(payload: &[u8]) -> Option<DefineRequest> {
             std::mem::size_of::<u8>(),
             "LOB define column count",
         )
-        .ok()
-        else {
+        .ok() else {
             return Ok(None);
         };
         let mut column_types = Vec::with_capacity(capacity);
@@ -570,6 +710,9 @@ pub struct LobRequest {
     pub offset: u64,
     /// Present when the client expects an amount back.
     pub amount: Option<u64>,
+    pub destination: u64,
+    pub create_type: Option<u8>,
+    pub write_data: Option<Vec<u8>>,
 }
 
 /// Parse a compact-thin LOB operation message.
@@ -594,14 +737,35 @@ pub fn parse_lob_request(payload: &[u8]) -> Result<LobRequest> {
     buf.read_u8()?; // SCN pointer
     buf.read_u8()?; // SCN array length
     let offset = buf.read_ub8()?;
-    buf.read_ub8()?; // destination offset
-    let has_amount = buf.read_u8()? != 0;
+    let destination = buf.read_ub8()?;
+    let marker = buf.read_u8()?;
+    let create_type = if operation == OP_CREATE_TEMP && marker > 1 {
+        Some(marker)
+    } else {
+        None
+    };
+    let has_amount = if create_type.is_some() {
+        buf.read_u8()? != 0
+    } else {
+        marker != 0
+    };
     for _ in 0..3 {
         buf.read_u16_be()?; // array LOB
     }
     let locator = buf.read_bytes(locator_len)?.to_vec();
+    if operation == OP_CREATE_TEMP {
+        buf.read_ub4()?; // requested character set
+    }
     let amount = if has_amount {
         Some(buf.read_ub8()?)
+    } else {
+        None
+    };
+    let write_data = if operation == OP_WRITE {
+        if buf.read_u8()? != TTC_LOB_DATA {
+            return Err(Error::Protocol("missing LOB write data".into()));
+        }
+        Some(buf.read_bytes_with_length()?.unwrap_or_default())
     } else {
         None
     };
@@ -610,34 +774,79 @@ pub fn parse_lob_request(payload: &[u8]) -> Result<LobRequest> {
         locator,
         offset,
         amount,
+        destination,
+        create_type,
+        write_data,
     })
 }
 
-/// Run one LOB operation against `store` and frame the reply. Writing,
-/// trimming and temporary LOBs are refused.
+/// Run one LOB operation against the connection's locator store.
 pub fn answer_lob_request(
     request: &LobRequest,
-    store: &LobStore,
+    store: &mut LobStore,
     response_completion: bool,
     jdbc_req_seq: Option<u8>,
 ) -> Result<Bytes> {
     let mut data: &[u8] = &[];
-    let entry = || {
-        store
-            .get(&request.locator)
-            .ok_or_else(|| Error::ora(22922, "nonexistent LOB value"))
-    };
+    let mut created = None;
     let amount = match request.operation {
+        OP_CREATE_TEMP => {
+            let kind = match (
+                request
+                    .create_type
+                    .map(u64::from)
+                    .unwrap_or(request.destination),
+                request.offset,
+            ) {
+                (112, 1) => JdbcLob::Clob,
+                (112, 2) | (368, _) => JdbcLob::Nclob,
+                (113, _) => JdbcLob::Blob,
+                _ => {
+                    return Err(Error::ora(
+                        22275,
+                        format!(
+                            "invalid temporary LOB type {} form {}",
+                            request.destination, request.offset
+                        ),
+                    ));
+                }
+            };
+            created = Some(store.create_temp(kind)?);
+            873 // database character set
+        }
+        OP_WRITE => {
+            let bytes = request.write_data.as_deref().unwrap_or_default();
+            store.write_temp(&request.locator, request.offset, bytes)?;
+            let id = store.temp_id(&request.locator)
+                .ok_or_else(|| Error::ora(22275, "invalid temporary LOB"))?;
+            let (kind, _) = store
+                .temps
+                .get(&id)
+                .ok_or_else(|| Error::ora(22275, "invalid temporary LOB"))?;
+            (bytes.len() / if *kind == JdbcLob::Blob { 1 } else { 2 }) as u64
+        }
+        OP_FREE_TEMP => {
+            store.free_temp(&request.locator)?;
+            0
+        }
         OP_READ => {
-            let (slice, taken) = entry()?.slice(request.offset, request.amount.unwrap_or(u64::MAX));
+            let (slice, taken) = store
+                .get(&request.locator)
+                .ok_or_else(|| Error::ora(22922, "nonexistent LOB value"))?
+                .slice(request.offset, request.amount.unwrap_or(u64::MAX));
             data = slice;
             taken
         }
-        OP_GET_LENGTH => entry()?.len(),
+        OP_GET_LENGTH => store
+            .get(&request.locator)
+            .ok_or_else(|| Error::ora(22922, "nonexistent LOB value"))?
+            .len(),
         OP_GET_CHUNK_SIZE => u64::from(CHUNK_SIZE),
         // Read-only values need no open state.
         OP_OPEN | OP_CLOSE => {
-            entry()?;
+            store
+                .get(&request.locator)
+                .ok_or_else(|| Error::ora(22922, "nonexistent LOB value"))?;
             request.amount.unwrap_or(0)
         }
         _ => {
@@ -656,9 +865,27 @@ pub fn answer_lob_request(
         buf.write_bytes_with_length(Some(data));
     }
     buf.write_u8(TTC_PARAMETER);
-    buf.write_bytes(&request.locator);
+    if let Some(locator) = created {
+        buf.write_bytes(&locator);
+        // The create request reserves the client's locator buffer.
+        for _ in locator.len()..request.locator.len() {
+            buf.write_u8(0);
+        }
+    } else {
+        buf.write_bytes(&request.locator);
+    }
+    if request.operation == OP_CREATE_TEMP {
+        buf.write_ub2(873); // character set
+    }
     if request.amount.is_some() {
-        buf.write_ub8(amount);
+        buf.write_ub8(if request.operation == OP_CREATE_TEMP {
+            0
+        } else {
+            amount
+        });
+    }
+    if request.operation == OP_CREATE_TEMP {
+        buf.write_u8(0); // non-null locator
     }
     match jdbc_req_seq {
         // ojdbc: the jdbc end-of-call echoing the request sequence.
@@ -710,6 +937,35 @@ mod tests {
     }
 
     #[test]
+    fn temporary_lobs_are_bounded_scoped_and_freed() {
+        let mut first = LobStore::new(8);
+        let mut second = LobStore::new(8);
+        let locator = first.create_temp(JdbcLob::Clob).unwrap();
+        let other = second.create_temp(JdbcLob::Clob).unwrap();
+        assert!(second.write_temp(&locator, 1, &[0, 65]).is_err());
+        first.write_temp(&locator, 1, &[0, 65, 0, 66]).unwrap();
+        first.write_temp(&locator, 2, &[0, 67]).unwrap();
+        assert!(first.write_temp(&locator, 3, &[0; 6]).is_err());
+        assert!(first.write_temp(&locator, 4, &[0, 1]).is_err());
+        let mut bind = wire::BindValue::Bytes(locator.clone());
+        first.resolve_bind(&mut bind).unwrap();
+        assert_eq!(bind, wire::BindValue::String("AC".into()));
+        first.free_temp(&locator).unwrap();
+        assert!(first.free_temp(&locator).is_err());
+        assert!(first.get(&locator).is_none());
+        assert!(second.get(&other).is_some());
+        assert_eq!(first.temp_bytes, 0);
+    }
+
+    #[test]
+    fn invalid_temporary_character_data_is_rejected_on_bind() {
+        let mut store = LobStore::new(8);
+        let locator = store.create_temp(JdbcLob::Nclob).unwrap();
+        store.write_temp(&locator, 1, &[0xd8, 0x00]).unwrap();
+        assert!(store.resolve_bind(&mut wire::BindValue::Bytes(locator)).is_err());
+    }
+
+    #[test]
     fn character_reads_slice_on_character_boundaries() {
         let mut store = LobStore::new(1024);
         let locator = store.register("aé€z".as_bytes().to_vec(), LobKind::Thin { binary: false });
@@ -728,7 +984,7 @@ mod tests {
         let request = parse_lob_request(&frame).unwrap();
         assert_eq!(request.operation, OP_READ);
         assert_eq!((request.offset, request.amount), (2, Some(3)));
-        let reply = answer_lob_request(&request, &store, false, None).unwrap();
+        let reply = answer_lob_request(&request, &mut store, false, None).unwrap();
         // data flags, LOB data message, short length, bytes, parameter message.
         assert_eq!(&reply[..7], &[0, 0, TTC_LOB_DATA, 3, 1, 0, 2]);
         assert_eq!(reply[7], TTC_PARAMETER);
@@ -744,7 +1000,7 @@ mod tests {
         assert!(store.get(&first).is_none());
         assert!(store.get(&second).is_some());
         let request = parse_lob_request(&request_frame(OP_READ, &first, 1, 6)).unwrap();
-        assert!(answer_lob_request(&request, &store, false, None).is_err());
+        assert!(answer_lob_request(&request, &mut store, false, None).is_err());
     }
 
     #[test]
@@ -885,7 +1141,10 @@ mod tests {
         );
         // Count within the protocol limit but requiring more bytes than the
         // frame contains is rejected too.
-        assert_eq!(parse_define_request(&define_request_frame(1000, &two)), None);
+        assert_eq!(
+            parse_define_request(&define_request_frame(1000, &two)),
+            None
+        );
     }
 
     #[test]
@@ -1041,7 +1300,7 @@ mod tests {
         let locator = &cell[cell.len() - LOCATOR_LEN..];
 
         let request = parse_lob_request(&request_frame(OP_READ, locator, 3, 3)).unwrap();
-        let reply = answer_lob_request(&request, &store, false, Some(9)).unwrap();
+        let reply = answer_lob_request(&request, &mut store, false, Some(9)).unwrap();
         assert_eq!(
             &reply[..2],
             &[0, 0],
@@ -1059,7 +1318,7 @@ mod tests {
         );
 
         let request = parse_lob_request(&request_frame(OP_GET_LENGTH, locator, 0, 0)).unwrap();
-        let reply = answer_lob_request(&request, &store, false, Some(9)).unwrap();
+        let reply = answer_lob_request(&request, &mut store, false, Some(9)).unwrap();
         assert_eq!(&reply[3 + LOCATOR_LEN..5 + LOCATOR_LEN], &[1, 5]);
     }
 
