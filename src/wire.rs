@@ -2533,6 +2533,7 @@ fn decode_bind_value(bind_type: impl Into<BindType>, raw: Option<Vec<u8>>) -> Re
         1 | 8 | 9 | 96 => String::from_utf8(raw)
             .map(BindValue::String)
             .map_err(|e| Error::DataConversionError(format!("bind string is not UTF-8: {e}"))),
+        2 if raw.is_empty() => Ok(BindValue::Null),
         2 => decode_oracle_number(&raw).map(BindValue::Number),
         // Oracle has no zero-length RAW: an empty binary bind is NULL, which
         // is how ojdbc sends `setNull` for BLOB and RAW.
@@ -5630,6 +5631,8 @@ mod tests {
 
     #[test]
     fn an_empty_raw_bind_is_null() {
+        assert_eq!(super::decode_bind_value(2, Some(Vec::new())).unwrap(), BindValue::Null);
+        assert!(super::decode_bind_value(2, Some(vec![0xc1, 0xff])).is_err());
         assert_eq!(
             super::decode_bind_value(23, Some(Vec::new())).unwrap(),
             BindValue::Null
