@@ -923,6 +923,13 @@ async fn run_connection<R: AsyncRuntime>(
     .await
 }
 
+/// Whether `TNSWIRE_OCI_DEBUG` asks for OCI tracing, read once (see the
+/// packet dump flag in `tns`).
+fn oci_debug() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("TNSWIRE_OCI_DEBUG").is_some())
+}
+
 /// Resolves when the process receives SIGINT (Ctrl-C) or, on Unix, SIGTERM.
 #[cfg(feature = "runtime-tokio")]
 async fn shutdown_signal() {
@@ -2012,7 +2019,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                 .or(last_execute.as_ref())
                                 .map(|entry| &**entry)
                         };
-                        if std::env::var("TNSWIRE_OCI_DEBUG").is_ok() {
+                        if oci_debug() {
                             eprintln!(
                                 "OCI-DEBUG reexec func=0x{:02x} seq=0x{:02x} named_id={:?} \
                                  id_map={:?} resolved={:?}",
@@ -2192,7 +2199,7 @@ async fn handle_connection<R: AsyncRuntime>(
                         continue;
                     }
                     debug!(bind_count = execute.binds.len(), "executing statement");
-                    if std::env::var("TNSWIRE_OCI_DEBUG").is_ok() {
+                    if oci_debug() {
                         eprintln!(
                             "OCI-DEBUG exec func=0x{:02x} seq=0x{:02x} sql={:?} raw[0..24]={:02x?}",
                             func_code,

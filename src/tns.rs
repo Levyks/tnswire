@@ -156,6 +156,8 @@ pub struct TnsStream<R: AsyncRuntime> {
     /// nothing. Subsequent messages already received simply wait in the
     /// buffer.
     incoming: BytesMut,
+    /// The packet being written, kept for the next one.
+    outgoing: Vec<u8>,
     /// Scratch buffer for one socket read before appending into `incoming`.
     /// Owned on `TnsStream` so connection futures do not embed 16 KiB on the
     /// stack and reads remain strictly Safe Rust.
@@ -190,6 +192,7 @@ impl<R: AsyncRuntime> TnsStream<R> {
             write_observer: None,
             oci_client: false,
             incoming: BytesMut::new(),
+            outgoing: Vec::new(),
             scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
             pushback: std::collections::VecDeque::new(),
             deadline: None,
@@ -212,6 +215,7 @@ impl<R: AsyncRuntime> TnsStream<R> {
             write_observer: None,
             oci_client: false,
             incoming: BytesMut::new(),
+            outgoing: Vec::new(),
             scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
             pushback: std::collections::VecDeque::new(),
             deadline: None,
@@ -460,13 +464,14 @@ impl<R: AsyncRuntime> TnsStream<R> {
         loop {
             match frame_requirement(&self.incoming, self.mode, self.oci_client)? {
                 FrameRequirement::Complete(total) => {
-                    let frame = self.incoming.split_to(total);
-                    let header: &[u8] = &frame[..8];
-                    let (length, used_small_header) =
-                        packet_length(header.try_into().expect("8 header bytes"), self.mode);
+                    // The payload is copied out once; the decoder buffer
+                    // only advances, so it keeps its allocation.
+                    let header: [u8; 8] = self.incoming[..8].try_into().expect("8 header bytes");
+                    let (length, used_small_header) = packet_length(&header, self.mode);
                     let packet_type = PacketType::try_from(header[4])?;
                     let flags = header[5];
-                    let payload = frame[8..].to_vec();
+                    let payload = Bytes::copy_from_slice(&self.incoming[8..total]);
+                    bytes::Buf::advance(&mut self.incoming, total);
                     tracing::debug!(
                         ?packet_type,
                         length,
@@ -474,7 +479,7 @@ impl<R: AsyncRuntime> TnsStream<R> {
                         payload_len = payload.len(),
                         "TNS packet read"
                     );
-                    if std::env::var("TNSWIRE_WIRE_DUMP").is_ok() {
+                    if wire_dump() {
                         eprintln!(
                             "<< {:?} len={} payload={}",
                             packet_type,
@@ -486,7 +491,7 @@ impl<R: AsyncRuntime> TnsStream<R> {
                         packet_type,
                         flags,
                         wire_len: length,
-                        payload: Bytes::from(payload),
+                        payload,
                     });
                 }
                 FrameRequirement::Incomplete => {
@@ -615,31 +620,32 @@ impl<R: AsyncRuntime> TnsStream<R> {
                 "TNS packet exceeds maximum size: {packet_len}"
             )));
         }
-        let mut buf = match self.mode {
+        // Packets are assembled in one buffer the stream keeps.
+        let mut buf = std::mem::take(&mut self.outgoing);
+        buf.clear();
+        buf.reserve(packet_len);
+        match self.mode {
             SduMode::Small => {
                 if packet_len > u16::MAX as usize {
+                    self.outgoing = buf;
                     return Err(Error::Protocol(format!(
                         "small-SDU TNS packet too large: {packet_len}"
                     )));
                 }
-                let mut b = BytesMut::with_capacity(8 + payload.len());
-                b.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
-                b.extend_from_slice(&[0x00, 0x00]); // packet checksum
-                b
+                buf.extend_from_slice(&(packet_len as u16).to_be_bytes());
+                buf.extend_from_slice(&[0x00, 0x00]); // packet checksum
             }
             SduMode::Large => {
-                let mut b = BytesMut::with_capacity(8 + payload.len());
-                b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
-                b
+                buf.extend_from_slice(&(packet_len as u32).to_be_bytes());
             }
-        };
+        }
 
         buf.extend_from_slice(&[packet_type as u8, flags]); // type + flags
         buf.extend_from_slice(&[0x00, 0x00]); // header checksum
         buf.extend_from_slice(payload);
 
         tracing::debug!(packet_type = ?packet_type, length = buf.len(), "TNS packet written");
-        if std::env::var("TNSWIRE_WIRE_DUMP").is_ok() {
+        if wire_dump() {
             eprintln!(
                 ">> {:?} len={} payload={}",
                 packet_type,
@@ -647,7 +653,9 @@ impl<R: AsyncRuntime> TnsStream<R> {
                 hex_dump(payload)
             );
         }
-        self.send(&buf).await?;
+        let sent = self.send(&buf).await;
+        self.outgoing = buf;
+        sent?;
         Ok(())
     }
 
@@ -782,6 +790,14 @@ fn frame_requirement(buf: &[u8], mode: SduMode, oci_client: bool) -> Result<Fram
         }
     }
     Ok(FrameRequirement::Complete(total))
+}
+
+/// Whether `TNSWIRE_WIRE_DUMP` asks for packet dumps. Read once: looking an
+/// environment variable up costs an allocation on some platforms, and this
+/// is asked for every packet.
+fn wire_dump() -> bool {
+    static DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DUMP.get_or_init(|| std::env::var_os("TNSWIRE_WIRE_DUMP").is_some())
 }
 
 fn packet_length(header: &[u8; 8], mode: SduMode) -> (usize, bool) {
