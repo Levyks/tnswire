@@ -1,6 +1,7 @@
 use bytes::Bytes;
 
 use crate::buffer::{ReadBuffer, WriteBuffer};
+use crate::rows::RowBatch;
 use crate::error::{Error, Result};
 
 pub const PROTOCOL_VERSION: u8 = 0x06;
@@ -2905,7 +2906,7 @@ pub fn temporal_bind_text(value: &str) -> Result<&str> {
 #[allow(clippy::too_many_arguments)]
 pub fn build_query_response(
     columns: &[ColumnMeta],
-    rows: &[Vec<Option<Vec<u8>>>],
+    rows: &RowBatch,
     cursor_id: u16,
     has_more: bool,
     response_completion: bool,
@@ -2930,7 +2931,7 @@ pub fn build_query_response(
 #[allow(clippy::too_many_arguments)]
 pub fn build_query_response_ex(
     columns: &[ColumnMeta],
-    rows: &[Vec<Option<Vec<u8>>>],
+    rows: &RowBatch,
     cursor_id: u16,
     has_more: bool,
     response_completion: bool,
@@ -2965,7 +2966,7 @@ pub fn build_query_response_ex(
 /// [`build_query_response`].
 pub fn build_query_response_oci(
     columns: &[ColumnMeta],
-    rows: &[Vec<Option<Vec<u8>>>],
+    rows: &RowBatch,
     cursor_id: u16,
     has_more: bool,
     _req_seq: u8,
@@ -2978,7 +2979,7 @@ pub fn build_query_response_oci(
 /// has the metadata and rejects (breaks on) a second describe.
 pub fn build_query_response_oci_ex(
     columns: &[ColumnMeta],
-    rows: &[Vec<Option<Vec<u8>>>],
+    rows: &RowBatch,
     cursor_id: u16,
     has_more: bool,
     with_describe: bool,
@@ -3006,10 +3007,10 @@ pub fn build_query_response_oci_ex(
     buf.write_zeros(10);
 
     // ---- ROW_DATA (0x07) per prefetched row -------------------------------
-    for row in rows {
+    for row in rows.rows() {
         buf.write_u8(0x07);
         for i in 0..columns.len() {
-            let value = row.get(i).cloned().flatten();
+            let value = row.get(i);
             match value {
                 Some(bytes) => {
                     buf.write_u8(bytes.len() as u8);
@@ -3201,7 +3202,7 @@ fn oci_random_rowid() -> [u8; 13] {
 #[allow(clippy::too_many_arguments)]
 fn build_query_response_inner(
     columns: &[ColumnMeta],
-    rows: &[Vec<Option<Vec<u8>>>],
+    rows: &RowBatch,
     cursor_id: u16,
     has_more: bool,
     response_completion: bool,
@@ -3262,10 +3263,10 @@ fn build_query_response_inner(
     }
 
     // RowData
-    for row in rows {
+    for row in rows.rows() {
         buf.write_u8(0x07); // RowData
         for (i, _col) in columns.iter().enumerate() {
-            buf.write_bytes_with_length(row.get(i).and_then(|value| value.as_deref()));
+            buf.write_bytes_with_length(row.get(i));
         }
     }
 
@@ -3332,7 +3333,7 @@ fn build_query_response_inner(
 /// `DESCRIBE_INFO`. Reverse-engineered from a live Oracle XE 21c capture.
 pub fn build_fetch_response_oci(
     columns: &[ColumnMeta],
-    rows: &[Vec<Option<Vec<u8>>>],
+    rows: &RowBatch,
     req_count: u32,
     cursor_id: u16,
     has_more: bool,
@@ -3359,10 +3360,10 @@ pub fn build_fetch_response_oci(
         buf.write_u16_le(0);
         buf.write_u32_le(0);
         buf.write_u32_le(0);
-        for row in rows {
+        for row in rows.rows() {
             buf.write_u8(0x07);
             for i in 0..columns.len() {
-                match row.get(i).cloned().flatten() {
+                match row.get(i) {
                     Some(v) => {
                         buf.write_u8(v.len() as u8);
                         buf.write_bytes(&v);
@@ -3405,7 +3406,7 @@ pub fn build_fetch_response_oci(
 }
 
 pub fn build_fetch_response(
-    rows: &[Vec<Option<Vec<u8>>>],
+    rows: &RowBatch,
     _cursor_id: u16,
     has_more: bool,
     response_completion: bool,
@@ -3416,11 +3417,11 @@ pub fn build_fetch_response(
     } else {
         0
     });
-    for row in rows {
+    for row in rows.rows() {
         write_row_header(&mut buf);
         buf.write_u8(0x07); // RowData
-        for field in row {
-            buf.write_bytes_with_length(field.as_deref());
+        for field in row.iter() {
+            buf.write_bytes_with_length(field);
         }
     }
     let (code, msg): (u32, Option<&str>) = if has_more {
@@ -3501,7 +3502,7 @@ pub(crate) fn write_jdbc_row_header(buf: &mut WriteBuffer, rows: usize) {
 }
 
 pub fn build_fetch_response_jdbc(
-    rows: &[Vec<Option<Vec<u8>>>],
+    rows: &RowBatch,
     cursor_id: u16,
     has_more: bool,
     req_seq: u8,
@@ -3511,10 +3512,10 @@ pub fn build_fetch_response_jdbc(
     if !rows.is_empty() {
         write_jdbc_row_header(&mut buf, rows.len());
     }
-    for row in rows {
+    for row in rows.rows() {
         buf.write_u8(0x07); // RowData
-        for field in row {
-            buf.write_bytes_with_length(field.as_deref());
+        for field in row.iter() {
+            buf.write_bytes_with_length(field);
         }
     }
     let (code, msg): (u32, Option<&str>) = if has_more {
@@ -4623,8 +4624,16 @@ impl ColumnMeta {
 }
 
 pub fn encode_oracle_number_i64(value: i64) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(12);
+    encode_oracle_number_i64_into(value, &mut encoded);
+    encoded
+}
+
+/// [`encode_oracle_number_i64`], appending to `out`.
+pub fn encode_oracle_number_i64_into(value: i64, out: &mut Vec<u8>) {
     if value == 0 {
-        return vec![0x80];
+        out.push(0x80);
+        return;
     }
 
     // Base-100 digits, most significant first: at most ten for a u64.
@@ -4639,16 +4648,12 @@ pub fn encode_oracle_number_i64(value: i64) -> Vec<u8> {
     let digits = reversed[..count].iter().rev().copied();
 
     if value > 0 {
-        let mut encoded = Vec::with_capacity(count + 1);
-        encoded.push(0xC0 + count as u8);
-        encoded.extend(digits.map(|digit| digit + 1));
-        encoded
+        out.push(0xC0 + count as u8);
+        out.extend(digits.map(|digit| digit + 1));
     } else {
-        let mut encoded = Vec::with_capacity(count + 2);
-        encoded.push(0x3F - count as u8);
-        encoded.extend(digits.map(|digit| 101 - digit));
-        encoded.push(102);
-        encoded
+        out.push(0x3F - count as u8);
+        out.extend(digits.map(|digit| 101 - digit));
+        out.push(102);
     }
 }
 
@@ -5434,7 +5439,7 @@ mod tests {
                 position: 1,
             },
         ];
-        let rows = vec![vec![Some(vec![0xc1, 0x08]), Some(b"xy".to_vec())]];
+        let rows: crate::rows::RowBatch = vec![vec![Some(vec![0xc1, 0x08]), Some(b"xy".to_vec())]].into();
         let got = build_query_response_oci(&cols, &rows, 3, false, 0);
 
         let want = hex_bytes(

@@ -15,6 +15,7 @@ use crate::server::OracleVersion;
 
 // The value/metadata types crossing the backend boundary, re-exported here so
 // implementors only need `tnswire::backend`.
+pub use crate::rows::{RowBatch, RowRef};
 pub use crate::wire::{BindValue, ColumnMeta};
 
 /// Everything the wire server learned while authenticating a client, handed
@@ -80,16 +81,13 @@ pub trait OracleBackendFactory: Send + Sync {
 pub trait OracleCursor: Send {
     fn columns(&self) -> &[ColumnMeta];
     fn is_exhausted(&self) -> bool;
-    async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>>;
+    /// Up to `max_rows` further rows, stopping before a row that would take
+    /// the batch's encoded size ([`RowRef::cost`]) past `max_bytes` unless it
+    /// is the first; an empty batch once the result is exhausted. The server
+    /// keeps rows it cannot send yet, so a backend that sizes rows only
+    /// approximately costs retained memory, not correctness.
+    async fn next_batch(&mut self, max_rows: usize, max_bytes: usize) -> Result<RowBatch>;
     async fn finish(&mut self);
-}
-
-/// A fully-materialized query result in Oracle wire encoding. Useful for
-/// backends that do not stream.
-#[derive(Debug)]
-pub struct QueryResult {
-    pub columns: Vec<ColumnMeta>,
-    pub rows: Vec<Vec<Option<Vec<u8>>>>,
 }
 
 /// How much column-describe fidelity the connected client's TTC describe parser

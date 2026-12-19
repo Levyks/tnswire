@@ -40,7 +40,11 @@ impl OracleCursor for MockCursor {
         self.rows.is_empty()
     }
 
-    async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
+    async fn next_batch(
+        &mut self,
+        n: usize,
+        _max_bytes: usize,
+    ) -> Result<tnswire::backend::RowBatch> {
         let mut out = Vec::new();
         while out.len() < n {
             let Some(row) = self.rows.pop_front() else {
@@ -48,7 +52,7 @@ impl OracleCursor for MockCursor {
             };
             out.push(row);
         }
-        Ok(out)
+        Ok(out.into())
     }
 
     async fn finish(&mut self) {

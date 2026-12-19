@@ -102,6 +102,7 @@ pub mod error;
 pub mod events;
 pub mod lob;
 pub mod profile;
+pub mod rows;
 pub mod runtime;
 pub mod server;
 #[cfg(feature = "tcps")]

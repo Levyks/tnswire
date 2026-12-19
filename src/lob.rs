@@ -15,6 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use bytes::Bytes;
 
 use crate::buffer::{ReadBuffer, WriteBuffer};
+use crate::rows::RowBatch;
 use crate::error::{Error, Result};
 use crate::wire::{self, ColumnMeta};
 
@@ -425,7 +426,7 @@ pub enum LobFraming {
 /// take the framing's default); their values become locators into `store`.
 pub fn build_rows_response(
     columns: &[ColumnMeta],
-    rows: Vec<Vec<Option<Vec<u8>>>>,
+    rows: &RowBatch,
     cells: &[LobCell],
     store: &mut LobStore,
     has_more: bool,
@@ -443,14 +444,14 @@ pub fn build_rows_response(
         wire::write_jdbc_row_header(&mut buf, rows.len());
     }
     let row_count = rows.len() as u64;
-    for row in rows {
+    for row in rows.rows() {
         if !jdbc {
             wire::write_row_header(&mut buf);
         }
         buf.write_u8(TTC_ROW_DATA);
-        for (index, cell) in row.into_iter().enumerate() {
+        for (index, cell) in row.iter().enumerate() {
             match columns.get(index).filter(|column| column.is_lob()) {
-                None => buf.write_bytes_with_length(cell.as_deref()),
+                None => buf.write_bytes_with_length(cell),
                 Some(column) => {
                     let framing = cells
                         .get(index)
@@ -505,13 +506,13 @@ pub fn build_rows_response(
 /// `Inline`.
 fn write_lob_cell(
     buf: &mut WriteBuffer,
-    cell: Option<Vec<u8>>,
+    cell: Option<&[u8]>,
     column: &ColumnMeta,
     framing: LobCell,
     store: &mut LobStore,
 ) {
     if framing == LobCell::Inline {
-        buf.write_bytes_with_length(cell.as_deref());
+        buf.write_bytes_with_length(cell);
         buf.write_ub4(0); // null indicator
         buf.write_ub4(0); // return code
         return;
@@ -526,7 +527,8 @@ fn write_lob_cell(
         },
         LobCell::JdbcLocator | LobCell::JdbcPrefetch(_) => LobKind::Jdbc(JdbcLob::of(column)),
     };
-    let locator = store.register(data, kind);
+    // The store keeps LOB values for later reads by locator.
+    let locator = store.register(data.to_vec(), kind);
     let entry = store.get(&locator).expect("a value just registered");
     buf.write_ub4(LOCATOR_LEN as u32);
     match framing {
@@ -748,11 +750,11 @@ mod tests {
     #[test]
     fn define_reply_uses_the_20c_end_of_call_layout_without_response_completion() {
         let columns = vec![ColumnMeta::varchar("C", 10)];
-        let rows = vec![vec![Some(b"ab".to_vec())]];
+        let rows: RowBatch = vec![vec![Some(b"ab".to_vec())]].into();
         let mut store = LobStore::new(1024);
         let define = build_rows_response(
             &columns,
-            rows.clone(),
+            &rows,
             &[],
             &mut store,
             false,
@@ -777,7 +779,7 @@ mod tests {
 
         let fetch = build_rows_response(
             &columns,
-            rows.clone(),
+            &rows,
             &[],
             &mut store,
             false,
@@ -788,7 +790,7 @@ mod tests {
 
         let completed = build_rows_response(
             &columns,
-            rows,
+            &rows,
             &[],
             &mut store,
             false,
@@ -894,7 +896,7 @@ mod tests {
         write_lob_cell(&mut buf, None, &clob, LobCell::Locator, &mut store);
         write_lob_cell(
             &mut buf,
-            Some(b"abc".to_vec()),
+            Some(&b"abc"[..]),
             &clob,
             LobCell::Locator,
             &mut store,
@@ -948,7 +950,7 @@ mod tests {
         let prefetch = LobCell::JdbcPrefetch(32768);
         write_lob_cell(
             &mut buf,
-            Some(b"hello clob".to_vec()),
+            Some(&b"hello clob"[..]),
             &ColumnMeta::clob("C"),
             prefetch,
             &mut store,
@@ -982,7 +984,7 @@ mod tests {
         let mut buf = WriteBuffer::new();
         write_lob_cell(
             &mut buf,
-            Some(text.as_bytes().to_vec()),
+            Some(text.as_bytes()),
             &nclob("N"),
             prefetch,
             &mut store,
@@ -1000,7 +1002,7 @@ mod tests {
         let mut buf = WriteBuffer::new();
         write_lob_cell(
             &mut buf,
-            Some(vec![1, 2, 3, 0xff]),
+            Some(&[1, 2, 3, 0xff][..]),
             &ColumnMeta::blob("B"),
             prefetch,
             &mut store,
@@ -1025,7 +1027,7 @@ mod tests {
         let text = "a\u{e9}\u{1d11e}z";
         write_lob_cell(
             &mut buf,
-            Some(text.as_bytes().to_vec()),
+            Some(text.as_bytes()),
             &ColumnMeta::clob("C"),
             LobCell::JdbcPrefetch(2),
             &mut store,
@@ -1066,11 +1068,11 @@ mod tests {
     #[test]
     fn jdbc_rows_without_a_define_carry_bare_locators() {
         let columns = vec![ColumnMeta::varchar("ID", 10), ColumnMeta::clob("C")];
-        let rows = vec![vec![Some(b"1".to_vec()), Some(b"x".to_vec())]];
+        let rows: RowBatch = vec![vec![Some(b"1".to_vec()), Some(b"x".to_vec())]].into();
         let mut store = LobStore::new(1024);
         let reply = build_rows_response(
             &columns,
-            rows,
+            &rows,
             &[],
             &mut store,
             false,

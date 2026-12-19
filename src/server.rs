@@ -10,7 +10,9 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::auth::{AuthState, hex_upper};
-use crate::backend::{ColumnMeta, DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor};
+use crate::backend::{
+    ColumnMeta, DescribeCaps, LoginContext, OracleBackendFactory, OracleCursor, RowBatch,
+};
 use crate::credentials::{AuthSecret, CredentialSource};
 use crate::error::{Error, Result};
 use crate::runtime::{AsyncJoinHandle, AsyncRuntime, AsyncTcpListener, TaskJoinError};
@@ -991,14 +993,6 @@ impl<K: std::hash::Hash + Eq + Clone, V> FifoCache<K, V> {
     }
 }
 
-/// Encoded-row cost used for the pending-output budget: one length byte per
-/// field plus the payload, matching the wire encoding's per-value framing.
-fn row_cost(row: &[Option<Vec<u8>>]) -> usize {
-    row.iter()
-        .map(|field| field.as_ref().map_or(1, |v| v.len() + 1))
-        .sum()
-}
-
 /// Cursor wrapper carrying explicit EOF plus the rows already pulled from the
 /// backend but not yet delivered (G wire ownership). Without it, byte-capped
 /// fetches had to either overshoot the pending-output budget by up to a whole
@@ -1008,15 +1002,22 @@ fn row_cost(row: &[Option<Vec<u8>>]) -> usize {
 /// ahead of demand.
 struct BufferedCursor {
     inner: Box<dyn OracleCursor>,
-    pending: std::collections::VecDeque<Vec<Option<Vec<u8>>>>,
+    /// The backend's last batch; rows before `delivered` have been sent.
+    pending: RowBatch,
+    delivered: usize,
 }
 
 impl BufferedCursor {
     fn new(inner: Box<dyn OracleCursor>) -> Self {
         Self {
             inner,
-            pending: std::collections::VecDeque::new(),
+            pending: RowBatch::new(),
+            delivered: 0,
         }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.delivered < self.pending.len()
     }
 
     fn columns(&self) -> &[ColumnMeta] {
@@ -1026,11 +1027,12 @@ impl BufferedCursor {
     /// EOF is explicit: the cursor is done only when the backend is drained
     /// AND every retained row has been delivered.
     fn is_exhausted(&self) -> bool {
-        self.inner.is_exhausted() && self.pending.is_empty()
+        self.inner.is_exhausted() && !self.has_pending()
     }
 
     async fn finish(&mut self) {
-        self.pending.clear();
+        self.pending = RowBatch::new();
+        self.delivered = 0;
         self.inner.finish().await;
     }
 
@@ -1044,32 +1046,45 @@ impl BufferedCursor {
         &mut self,
         max_rows: usize,
         max_bytes: usize,
-    ) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
-        let mut rows: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
+    ) -> Result<RowBatch> {
+        let mut rows = RowBatch::new();
         let mut bytes = 0usize;
-        // Geometric ramp 1, 2, 4, … 32 on backend pulls: small rows reach
-        // full-size chunks within a few roundtrips while huge rows are not
-        // pulled far ahead of demand. Retained rows are bounded by one chunk.
-        let mut chunk = 1usize;
+        // A batch shorter than asked ends at the budget or the result's end:
+        // a further pull for this fetch would only retain rows.
+        let mut pulled_short = false;
         while rows.len() < max_rows {
-            if self.pending.is_empty() {
-                if self.inner.is_exhausted() {
+            if !self.has_pending() {
+                if pulled_short || self.inner.is_exhausted() {
                     break;
                 }
-                let want = (max_rows - rows.len()).max(1).min(chunk);
-                let piece = self.inner.next_batch(want).await?;
+                // The backend stops near the remaining budget itself, so one
+                // pull fills the fetch and little is retained.
+                let asked = max_rows - rows.len();
+                let piece = self
+                    .inner
+                    .next_batch(asked, max_bytes.saturating_sub(bytes).max(1))
+                    .await?;
                 if piece.is_empty() {
                     break;
                 }
-                chunk = (chunk * 2).min(32);
-                self.pending.extend(piece);
+                pulled_short = piece.len() < asked;
+                // A first batch that fits whole is sent as it is.
+                if rows.is_empty() && piece.len() <= max_rows && piece.cost() <= max_bytes {
+                    bytes = piece.cost();
+                    rows = piece;
+                    continue;
+                }
+                self.pending = piece;
+                self.delivered = 0;
             }
-            let cost = row_cost(self.pending.front().expect("pending non-empty"));
-            if rows.len() >= max_rows || (!rows.is_empty() && bytes + cost > max_bytes) {
+            let row = self.pending.row(self.delivered);
+            let cost = row.cost();
+            if !rows.is_empty() && bytes + cost > max_bytes {
                 break;
             }
             bytes += cost;
-            rows.push(self.pending.pop_front().expect("pending non-empty"));
+            rows.push_row(row);
+            self.delivered += 1;
         }
         Ok(rows)
     }
@@ -2310,7 +2325,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                 }
                                 let response = wire::build_query_response_ex(
                                     cur.columns(),
-                                    &[],
+                                    &RowBatch::new(),
                                     cursor_id,
                                     true,
                                     response_completion,
@@ -2726,14 +2741,14 @@ async fn handle_connection<R: AsyncRuntime>(
                             let response = if oci_dialect {
                                 wire::build_fetch_response_oci(
                                     &[],
-                                    &[],
+                                    &RowBatch::new(),
                                     req_rows,
                                     cursor_id,
                                     false,
                                     oci_rows_sent,
                                 )
                             } else {
-                                wire::build_fetch_response(&[], 0, false, response_completion)
+                                wire::build_fetch_response(&RowBatch::new(), 0, false, response_completion)
                             };
                             tns.write_packet(PacketType::Data, &response).await?;
                         }
@@ -3001,7 +3016,7 @@ async fn serve_lob_batch<R: AsyncRuntime>(
             let sent = rows.len();
             let response = crate::lob::build_rows_response(
                 entry.cursor.columns(),
-                rows,
+                &rows,
                 &entry.lob_cells,
                 lobs,
                 more,
@@ -3576,14 +3591,18 @@ mod budget_tests {
         fn columns(&self) -> &[crate::backend::ColumnMeta] {
             &[]
         }
-        async fn next_batch(&mut self, n: usize) -> crate::Result<Vec<Vec<Option<Vec<u8>>>>> {
+        async fn next_batch(
+            &mut self,
+            n: usize,
+            _max_bytes: usize,
+        ) -> crate::Result<crate::backend::RowBatch> {
             let mut out = Vec::new();
             while out.len() < n
                 && let Some(row) = self.rows.pop_front()
             {
                 out.push(row);
             }
-            Ok(out)
+            Ok(out.into())
         }
         fn is_exhausted(&self) -> bool {
             self.rows.is_empty()
@@ -3593,6 +3612,67 @@ mod budget_tests {
 
     fn row_of(len: usize) -> Vec<Option<Vec<u8>>> {
         vec![Some(vec![b'x'; len])]
+    }
+
+    /// A cursor recording each pull's limits and honouring the byte budget.
+    struct BudgetCursor {
+        rows: std::collections::VecDeque<Vec<Option<Vec<u8>>>>,
+        pulls: std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::backend::OracleCursor for BudgetCursor {
+        fn columns(&self) -> &[crate::backend::ColumnMeta] {
+            &[]
+        }
+        async fn next_batch(
+            &mut self,
+            n: usize,
+            max_bytes: usize,
+        ) -> crate::Result<crate::backend::RowBatch> {
+            self.pulls.lock().unwrap().push((n, max_bytes));
+            let mut out = crate::backend::RowBatch::new();
+            let mut bytes = 0;
+            while out.len() < n
+                && let Some(row) = self.rows.front()
+            {
+                let cost: usize = row.iter().map(|c| c.as_ref().map_or(1, |v| v.len() + 1)).sum();
+                if !out.is_empty() && bytes + cost > max_bytes {
+                    break;
+                }
+                bytes += cost;
+                let row = self.rows.pop_front().unwrap();
+                out.push_row(crate::backend::RowBatch::from(vec![row]).row(0));
+            }
+            Ok(out)
+        }
+        fn is_exhausted(&self) -> bool {
+            self.rows.is_empty()
+        }
+        async fn finish(&mut self) {}
+    }
+
+    /// One fetch is one backend pull carrying the fetch's limits, whether it
+    /// ends at the row limit, the byte budget or the result's end.
+    #[test]
+    fn a_fetch_pulls_once_with_its_budget() {
+        poll_ready(async {
+            let pulls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut cur = super::BufferedCursor::new(Box::new(BudgetCursor {
+                rows: (0..250).map(|_| row_of(9)).collect(),
+                pulls: std::sync::Arc::clone(&pulls),
+            }));
+            let first = cur.pull_capped(100, usize::MAX).await.unwrap();
+            assert_eq!(first.len(), 100);
+            assert_eq!(*pulls.lock().unwrap(), [(100, usize::MAX)]);
+            let second = cur.pull_capped(100, 10 * 50).await.unwrap();
+            assert_eq!(second.len(), 50, "rows of 10 encoded bytes within 500");
+            assert_eq!(pulls.lock().unwrap()[1], (100, 500));
+            let rest = cur.pull_capped(1000, usize::MAX).await.unwrap();
+            assert_eq!(rest.len(), 100);
+            assert!(cur.is_exhausted());
+            assert_eq!(pulls.lock().unwrap().len(), 3);
+        });
     }
 
     fn buffered(rows: Vec<Vec<Option<Vec<u8>>>>) -> super::BufferedCursor {
@@ -3633,7 +3713,7 @@ mod budget_tests {
             );
             assert!(!first.is_empty(), "at least one row always delivered");
             assert!(
-                first.iter().all(|r| r[0].as_ref().unwrap().len() == 1024),
+                first.rows().all(|r| r.get(0).unwrap().len() == 1024),
                 "rows are never truncated"
             );
             // The rows not delivered are still in the cursor — exact conservation.
@@ -3641,7 +3721,7 @@ mod budget_tests {
             while !cur.is_exhausted() {
                 let piece = cur.pull_capped(100, usize::MAX).await.unwrap();
                 assert!(!piece.is_empty(), "non-exhausted cursor always yields");
-                rest.extend(piece);
+                rest.extend(piece.rows().map(|row| row.len()));
             }
             assert_eq!(first.len() + rest.len(), 100, "no row lost or duplicated");
         });
@@ -3662,7 +3742,7 @@ mod budget_tests {
             let first = cur.pull_capped(100, 1010).await.unwrap();
             assert_eq!(first.len(), 10, "exactly the narrow rows fit");
             assert!(
-                first.iter().all(|r| r[0].as_ref().unwrap().len() == 100),
+                first.rows().all(|r| r.get(0).unwrap().len() == 100),
                 "no large row sneaks into the capped batch"
             );
             assert!(!cur.is_exhausted(), "retained rows mean more data");
@@ -3670,8 +3750,8 @@ mod budget_tests {
             // row under a fresh budget.
             let second = cur.pull_capped(100, usize::MAX).await.unwrap();
             assert_eq!(second.len(), 2);
-            assert_eq!(second[0][0].as_ref().unwrap().len(), 5120);
-            assert_eq!(second[1][0].as_ref().unwrap().len(), 100);
+            assert_eq!(second.row(0).get(0).unwrap().len(), 5120);
+            assert_eq!(second.row(1).get(0).unwrap().len(), 100);
             assert!(cur.is_exhausted(), "everything delivered");
         });
     }
@@ -3700,12 +3780,12 @@ mod budget_tests {
             let mut cur = buffered(vec![row_of(5 * 1024 * 1024), row_of(10)]);
             let batch = cur.pull_capped(10, 1024).await.unwrap();
             assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0][0].as_ref().unwrap().len(), 5 * 1024 * 1024);
+            assert_eq!(batch.row(0).get(0).unwrap().len(), 5 * 1024 * 1024);
             // The oversized row also never carries a second row along with it.
             assert!(!cur.is_exhausted());
             let rest = cur.pull_capped(10, 1024).await.unwrap();
             assert_eq!(rest.len(), 1);
-            assert_eq!(rest[0][0].as_ref().unwrap().len(), 10);
+            assert_eq!(rest.row(0).get(0).unwrap().len(), 10);
         });
     }
 
@@ -3717,10 +3797,10 @@ mod budget_tests {
             let mut cur = buffered(vec![row_of(10), row_of(4096), row_of(10)]);
             let first = cur.pull_capped(10, 1024).await.unwrap();
             assert_eq!(first.len(), 1, "only the narrow row fits before the giant");
-            assert_eq!(first[0][0].as_ref().unwrap().len(), 10);
+            assert_eq!(first.row(0).get(0).unwrap().len(), 10);
             let second = cur.pull_capped(10, 1024).await.unwrap();
             assert_eq!(second.len(), 1, "giant row delivered alone");
-            assert_eq!(second[0][0].as_ref().unwrap().len(), 4096);
+            assert_eq!(second.row(0).get(0).unwrap().len(), 4096);
             let third = cur.pull_capped(10, 1024).await.unwrap();
             assert_eq!(third.len(), 1);
             assert!(cur.is_exhausted());
