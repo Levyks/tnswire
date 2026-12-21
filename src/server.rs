@@ -995,6 +995,12 @@ impl<K: std::hash::Hash + Eq + Clone, V> FifoCache<K, V> {
         self.map.get(key)
     }
 
+    fn remove(&mut self, key: &K) {
+        if self.map.remove(key).is_some() {
+            self.order.retain(|entry| entry != key);
+        }
+    }
+
     fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.map.iter()
     }
@@ -1791,6 +1797,7 @@ async fn handle_connection<R: AsyncRuntime>(
                     // replace-on-execute behaviour.
                     if oci_dialect || newer_describe_framing {
                         for id in wire::piggyback_closed_cursors(&req.payload) {
+                            query_prefetch.remove(&id);
                             if let Some(mut closed) = cursors.remove(&id) {
                                 closed.cursor.finish().await;
                             }
