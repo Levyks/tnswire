@@ -1,6 +1,6 @@
 [package]
 name = "tnswire"
-version = "0.1.6"
+version = "0.1.8"
 edition = "2024"
 license = "Apache-2.0"
 description = "Clean-room Oracle TNS/TTI wire-protocol server library: serve Oracle clients from any backend"
