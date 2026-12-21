@@ -2659,6 +2659,15 @@ async fn handle_connection<R: AsyncRuntime>(
                         wire::parse_fetch_request(&payload).unwrap_or((cursor_id, 100))
                     };
                     let fetch_cid = if fetch_cid == 0 { cursor_id } else { fetch_cid };
+                    if !oci_dialect
+                        && newer_describe_framing
+                        && req_rows > 0
+                        && wire::parse_fetch_request(&payload).is_ok()
+                        && let Some((sql, _)) = oci_id_to_sql.get(&fetch_cid).map(|entry| &**entry)
+                        && query_prefetch.get(sql).is_some()
+                    {
+                        query_prefetch.insert(sql.clone(), req_rows);
+                    }
                     let batch = if oci_dialect {
                         (req_rows.clamp(1, 500)) as usize
                     } else {
