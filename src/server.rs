@@ -913,14 +913,7 @@ async fn run_connection<R: AsyncRuntime>(
         );
         return Ok(());
     }
-    handle_connection(
-        plain,
-        session_id,
-        addr,
-        config,
-        factory,
-    )
-    .await
+    handle_connection(plain, session_id, addr, config, factory).await
 }
 
 /// Whether `TNSWIRE_OCI_DEBUG` asks for OCI tracing, read once (see the
@@ -1055,11 +1048,7 @@ impl BufferedCursor {
     /// still delivered whole and alone — row integrity beats the soft byte
     /// limit — but never with a second row beside it. Rows pulled past the
     /// boundary stay in `pending` for the next fetch instead of overshooting.
-    async fn pull_capped(
-        &mut self,
-        max_rows: usize,
-        max_bytes: usize,
-    ) -> Result<RowBatch> {
+    async fn pull_capped(&mut self, max_rows: usize, max_bytes: usize) -> Result<RowBatch> {
         let mut rows = RowBatch::new();
         let mut bytes = 0usize;
         // A batch shorter than asked ends at the budget or the result's end:
@@ -1109,6 +1098,12 @@ impl BufferedCursor {
 /// of 1 for statements its classifier does not treat as queries; it still
 /// consumes the whole first Execute batch, so legacy compact clients get the
 /// normal query prefetch, bounded like the strict path.
+fn has_long_columns(columns: &[ColumnMeta]) -> bool {
+    columns
+        .iter()
+        .any(|column| matches!(column.oracle_type, 8 | 24))
+}
+
 fn first_batch_rows(oci_dialect: bool, response_completion: bool, prefetch: u32) -> usize {
     const DEFAULT_BATCH: usize = 100;
     const MAX_BATCH: usize = 50_000;
@@ -1260,7 +1255,10 @@ async fn handle_connection<R: AsyncRuntime>(
                 }
             };
             if let Some(what) = ano.unsatisfiable_requirement() {
-                warn!(session_id, what, "client requires a protection this listener cannot provide");
+                warn!(
+                    session_id,
+                    what, "client requires a protection this listener cannot provide"
+                );
                 tns.write_refuse(12660).await?;
                 return Err(Error::Protocol(format!(
                     "ORA-12660: client requires {what}; this listener is plaintext only"
@@ -1394,24 +1392,25 @@ async fn handle_connection<R: AsyncRuntime>(
     // verifier. The login is a challenge/response, so the server must hold the
     // password or verifier locally to verify the client's proof. An unknown
     // user with no fallback configured is rejected up front.
-    let (auth_secret, mut auth_proof, auth_verification) = match config.credentials.resolve(&username) {
-        Some(resolved) => (resolved.secret, resolved.proof, resolved.verification),
-        None => {
-            debug!("no credential for user {username:?}");
-            tns.write_packet(
-                PacketType::Data,
-                &build_error_response(
-                    response_completion,
-                    newer_describe_framing,
-                    oci_dialect,
-                    1017,
-                    "invalid username/password",
-                ),
-            )
-            .await?;
-            return Ok(());
-        }
-    };
+    let (auth_secret, mut auth_proof, auth_verification) =
+        match config.credentials.resolve(&username) {
+            Some(resolved) => (resolved.secret, resolved.proof, resolved.verification),
+            None => {
+                debug!("no credential for user {username:?}");
+                tns.write_packet(
+                    PacketType::Data,
+                    &build_error_response(
+                        response_completion,
+                        newer_describe_framing,
+                        oci_dialect,
+                        1017,
+                        "invalid username/password",
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
 
     // Auth verifier family follows the impersonated release. The 12c PBKDF2
     // verifier is required by python-oracledb thin and modern JDBC thin; the
@@ -1576,7 +1575,9 @@ async fn handle_connection<R: AsyncRuntime>(
         // runtime's blocking pool. The password moves into a guard that
         // overwrites it however the task ends, including a task that fails or
         // never runs; a failed task rejects the login.
-        let password = recovered_password.take().unwrap_or_else(|| Zeroing(Vec::new()));
+        let password = recovered_password
+            .take()
+            .unwrap_or_else(|| Zeroing(Vec::new()));
         let verification = std::sync::Arc::clone(verification);
         let proof = tns
             .runtime()
@@ -1778,6 +1779,27 @@ async fn handle_connection<R: AsyncRuntime>(
             {}
             req.payload = bytes::Bytes::from(whole);
         }
+        // JDBC may split a LOB write before the declared CLR chunk ends.
+        // Only a structurally incomplete request can consume a continuation.
+        if req.packet_type == PacketType::Data
+            && req.payload.get(2..4) == Some(&[0x03, crate::lob::LOB_FUNCTION])
+            && matches!(
+                crate::lob::parse_lob_request(&req.payload),
+                Err(Error::BufferUnderflow { .. })
+            )
+        {
+            let mut whole = req.payload.to_vec();
+            while whole.len() < 64 * 1024 * 1024
+                && matches!(
+                    crate::lob::parse_lob_request(&whole),
+                    Err(Error::BufferUnderflow { .. })
+                )
+                && tns
+                    .append_continuation(&mut whole, std::time::Duration::from_secs(5))
+                    .await?
+            {}
+            req.payload = bytes::Bytes::from(whole);
+        }
         match req.packet_type {
             PacketType::Data => {
                 if req.payload.len() < 4 {
@@ -1889,7 +1911,14 @@ async fn handle_connection<R: AsyncRuntime>(
                                 &mut tns,
                                 session.as_ref(),
                                 &hooks,
-                                cur.pull_capped(batch, config.max_pending_output_bytes),
+                                cur.pull_capped(
+                                    if jdbc_lobs && has_long_columns(cur.columns()) {
+                                        1
+                                    } else {
+                                        batch
+                                    },
+                                    config.max_pending_output_bytes,
+                                ),
                             )
                             .await?
                             {
@@ -1909,7 +1938,11 @@ async fn handle_connection<R: AsyncRuntime>(
                                         )
                                     } else if newer_describe_framing {
                                         wire::build_fetch_response_jdbc(
-                                            &rows, refetch_id, more, req_seq,
+                                            cur.columns(),
+                                            &rows,
+                                            refetch_id,
+                                            more,
+                                            req_seq,
                                         )
                                     } else {
                                         wire::build_fetch_response(
@@ -1982,7 +2015,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                 let hint = wire::parse_execute_cursor_id(&payload)
                                     .and_then(|id| oci_id_to_sql.get(&id))
                                     .or(last_execute.as_ref())
-                                .map(|entry| &**entry);
+                                    .map(|entry| &**entry);
                                 match hint {
                                     Some((sql, types)) => {
                                         wire::parse_execute_values_scan(&payload, sql, types)
@@ -2081,7 +2114,7 @@ async fn handle_connection<R: AsyncRuntime>(
                             )),
                         }
                     };
-                    let execute = match parsed {
+                    let mut execute = match parsed {
                         Ok(execute) => execute,
                         Err(e) => {
                             // A `0x5E` that carries no SQL text is ojdbc thin
@@ -2139,6 +2172,34 @@ async fn handle_connection<R: AsyncRuntime>(
                             continue;
                         }
                     };
+                    // Temporary locators belong to this connection. Resolve
+                    // them before the backend sees any bind or batch row.
+                    let resolve_row = |row: &mut Vec<wire::BindValue>| {
+                        for (bind, ty) in row.iter_mut().zip(&execute.bind_types) {
+                            if matches!(ty.oracle_type, 8 | 112 | 113) {
+                                lobs.resolve_bind(bind)?;
+                            }
+                        }
+                        Ok::<_, Error>(())
+                    };
+                    let resolved = resolve_row(&mut execute.binds)
+                        .and_then(|()| execute.bind_rows.iter_mut().try_for_each(resolve_row));
+                    if let Err(error) = resolved {
+                        let (code, message, pos) = oracle_error_for_pos(&error);
+                        write_error_response(
+                            &mut tns,
+                            &hooks,
+                            oci_dialect,
+                            response_completion,
+                            newer_describe_framing,
+                            code,
+                            &message,
+                            pos,
+                            req_seq,
+                        )
+                        .await?;
+                        continue;
+                    }
                     if newer_describe_framing && !oci_dialect {
                         if func_code != 0x5E {
                             if let Some(id) = wire::parse_reexecute_cursor_id(&payload) {
@@ -2186,9 +2247,7 @@ async fn handle_connection<R: AsyncRuntime>(
                     }
                     if func_code == 0x5E && !execute.sql.is_empty() {
                         let entry = match &last_execute {
-                            Some(last)
-                                if last.0 == execute.sql && last.1 == execute.bind_types =>
-                            {
+                            Some(last) if last.0 == execute.sql && last.1 == execute.bind_types => {
                                 Arc::clone(last)
                             }
                             _ => Arc::new((execute.sql.clone(), execute.bind_types.clone())),
@@ -2433,16 +2492,22 @@ async fn handle_connection<R: AsyncRuntime>(
                             } else {
                                 execute.prefetch
                             };
-                            let batch = first_batch_rows(
-                                oci_dialect,
-                                response_completion,
-                                prefetch,
-                            );
+                            // ojdbc consumes LONG as a stream before it can
+                            // advance to the next row. Keep each such reply to
+                            // one row regardless of the requested array size.
+                            let batch = if jdbc_lobs && has_long_columns(cur.columns()) {
+                                1
+                            } else {
+                                first_batch_rows(oci_dialect, response_completion, prefetch)
+                            };
                             match race_break(
                                 &mut tns,
                                 session.as_ref(),
                                 &hooks,
-                                cur.pull_capped(batch, config.max_pending_output_bytes),
+                                cur.pull_capped(
+                                    batch,
+                                    config.max_pending_output_bytes,
+                                ),
                             )
                             .await?
                             {
@@ -2556,7 +2621,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                     wire::DmlKind::of(&execute.sql),
                                 )
                             } else if newer_describe_framing {
-                                wire::build_dml_response_jdbc(rows_affected, req_seq)
+                                wire::build_dml_response_jdbc(rows_affected, req_seq, if is_ddl { 0 } else { cursor_id })
                             } else {
                                 build_dml_response(rows_affected)
                             };
@@ -2653,6 +2718,7 @@ async fn handle_connection<R: AsyncRuntime>(
                                 &wire_outputs,
                                 newer_describe_framing,
                                 req_seq,
+                                cursor_id,
                             );
                             tns.write_packet(PacketType::Data, &response).await?;
                             drop(wire_outputs);
@@ -2751,7 +2817,14 @@ async fn handle_connection<R: AsyncRuntime>(
                                 &mut tns,
                                 session.as_ref(),
                                 &hooks,
-                                cur.pull_capped(batch, config.max_pending_output_bytes),
+                                cur.pull_capped(
+                                    if jdbc_lobs && has_long_columns(cur.columns()) {
+                                        1
+                                    } else {
+                                        batch
+                                    },
+                                    config.max_pending_output_bytes,
+                                ),
                             )
                             .await?
                             {
@@ -2772,7 +2845,11 @@ async fn handle_connection<R: AsyncRuntime>(
                                         )
                                     } else if newer_describe_framing {
                                         wire::build_fetch_response_jdbc(
-                                            &rows, fetch_cid, more, req_seq,
+                                            cur.columns(),
+                                            &rows,
+                                            fetch_cid,
+                                            more,
+                                            req_seq,
                                         )
                                     } else {
                                         wire::build_fetch_response(
@@ -2841,7 +2918,12 @@ async fn handle_connection<R: AsyncRuntime>(
                                     oci_rows_sent,
                                 )
                             } else {
-                                wire::build_fetch_response(&RowBatch::new(), 0, false, response_completion)
+                                wire::build_fetch_response(
+                                    &RowBatch::new(),
+                                    0,
+                                    false,
+                                    response_completion,
+                                )
                             };
                             tns.write_packet(PacketType::Data, &response).await?;
                         }
@@ -2883,7 +2965,7 @@ async fn handle_connection<R: AsyncRuntime>(
                         let _ = tns
                             .write_packet(
                                 PacketType::Data,
-                                &wire::build_dml_response_jdbc(0, req_seq),
+                                &wire::build_dml_response_jdbc(0, req_seq, 0),
                             )
                             .await;
                     }
@@ -2907,7 +2989,7 @@ async fn handle_connection<R: AsyncRuntime>(
                             let resp = if oci_dialect {
                                 wire::build_txn_response_oci()
                             } else if newer_describe_framing {
-                                wire::build_dml_response_jdbc(0, req_seq)
+                                wire::build_dml_response_jdbc(0, req_seq, 0)
                             } else {
                                 wire::build_dml_response(0)
                             };
@@ -2940,7 +3022,7 @@ async fn handle_connection<R: AsyncRuntime>(
                     let answered = crate::lob::parse_lob_request(&payload).and_then(|request| {
                         crate::lob::answer_lob_request(
                             &request,
-                            &lobs,
+                            &mut lobs,
                             response_completion,
                             jdbc_lobs.then_some(req_seq),
                         )
@@ -2980,7 +3062,7 @@ async fn handle_connection<R: AsyncRuntime>(
                     match crate::ttc::FunctionCode::from_u8(func_code).dispatch() {
                         crate::ttc::Dispatch::NoOp => {
                             let resp = if newer_describe_framing {
-                                wire::build_dml_response_jdbc(0, req_seq)
+                                wire::build_dml_response_jdbc(0, req_seq, 0)
                             } else {
                                 wire::build_dml_response(0)
                             };
@@ -3333,9 +3415,11 @@ async fn write_error_response<R: AsyncRuntime>(
 
 fn is_ddl_statement(sql: &str) -> bool {
     let first = sql.split_whitespace().next().unwrap_or_default();
-    ["CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "COMMENT", "REFRESH"]
-        .iter()
-        .any(|keyword| first.eq_ignore_ascii_case(keyword))
+    [
+        "CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "COMMENT", "REFRESH",
+    ]
+    .iter()
+    .any(|keyword| first.eq_ignore_ascii_case(keyword))
 }
 
 #[cfg(test)]
@@ -3728,7 +3812,10 @@ mod budget_tests {
             while out.len() < n
                 && let Some(row) = self.rows.front()
             {
-                let cost: usize = row.iter().map(|c| c.as_ref().map_or(1, |v| v.len() + 1)).sum();
+                let cost: usize = row
+                    .iter()
+                    .map(|c| c.as_ref().map_or(1, |v| v.len() + 1))
+                    .sum();
                 if !out.is_empty() && bytes + cost > max_bytes {
                     break;
                 }

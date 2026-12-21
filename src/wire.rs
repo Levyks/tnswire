@@ -1,8 +1,8 @@
 use bytes::Bytes;
 
 use crate::buffer::{ReadBuffer, WriteBuffer};
-use crate::rows::RowBatch;
 use crate::error::{Error, Result};
+use crate::rows::RowBatch;
 
 pub const PROTOCOL_VERSION: u8 = 0x06;
 pub const CHARSET_UTF8: u16 = 873;
@@ -156,7 +156,10 @@ pub fn parse_ano_request(payload: &[u8]) -> crate::error::Result<AnoRequest> {
             let data = payload
                 .get(at + 4..at + 4 + len)
                 .ok_or_else(|| bad("sub-packet overruns body"))?;
-            if kind == ANO_SUB_ARRAY && level.is_none() && matches!(service, ANO_SERVICE_ENCRYPTION | ANO_SERVICE_INTEGRITY) {
+            if kind == ANO_SUB_ARRAY
+                && level.is_none()
+                && matches!(service, ANO_SERVICE_ENCRYPTION | ANO_SERVICE_INTEGRITY)
+            {
                 level = Some(if !data.is_empty() && !data.contains(&0) {
                     AnoLevel::Required
                 } else {
@@ -1257,6 +1260,39 @@ fn read_thin_bind_descriptor_tail(buf: &mut ReadBuffer) -> Result<u8> {
     Ok(charset_form)
 }
 
+/// LOB binds carry a locator length followed by the locator's CLR.
+fn read_bind_bytes(buf: &mut ReadBuffer, bind_type: BindType) -> Result<Option<Vec<u8>>> {
+    if matches!(bind_type.oracle_type, 24 | 112 | 113) && buf.peek_u8()? == 0xfe {
+        // Unlike legacy short binds, a JDBC CLR stream ends with a zero
+        // chunk. An absent terminator means the next TNS packet is needed.
+        buf.read_u8()?;
+        let mut data = Vec::new();
+        loop {
+            let len = buf.read_ub4()? as usize;
+            if len == 0 {
+                break;
+            }
+            data.extend_from_slice(buf.read_bytes(len)?);
+        }
+        return Ok(Some(data));
+    }
+    if matches!(bind_type.oracle_type, 8 | 112 | 113)
+        && buf.remaining_slice().starts_with(&[1, 40, 40, 0, 38])
+    {
+        let len = buf.read_ub4()? as usize;
+        if len == 0 {
+            return Ok(None);
+        }
+        let bytes = buf.read_bytes_with_length()?;
+        if bytes.as_ref().is_none_or(|value| value.len() != len) {
+            return Err(Error::Protocol("invalid LOB locator length".into()));
+        }
+        Ok(bytes)
+    } else {
+        buf.read_bytes_with_length()
+    }
+}
+
 /// Decode one tolerant bind value row from already-read `num_iters` entries;
 /// short values stop the row rather than dropping the connection (existing
 /// duplicate/OUT-bind tolerance).
@@ -1274,8 +1310,15 @@ fn read_bind_row(
     )?;
     let mut row = Vec::with_capacity(capacity);
     for &bind_type in bind_types {
-        match buf.read_bytes_with_length() {
+        match read_bind_bytes(buf, bind_type) {
             Ok(raw) => row.push(decode_bind_value(bind_type, raw)?),
+            Err(e @ Error::BufferUnderflow { .. })
+                if bind_types
+                    .iter()
+                    .any(|t| matches!(t.oracle_type, 24 | 112 | 113)) =>
+            {
+                return Err(e);
+            }
             Err(Error::BufferUnderflow { .. }) => break,
             Err(e) => return Err(e),
         }
@@ -2316,7 +2359,7 @@ pub fn parse_execute_values_scan(
             .ok()?;
             let mut row = Vec::with_capacity(capacity);
             for &t in bind_types {
-                let raw = buf.read_bytes_with_length().ok()?;
+                let raw = read_bind_bytes(&mut buf, t).ok()?;
                 row.push(decode_bind_value(t, raw).ok()?);
             }
             rows.push(row);
@@ -2423,7 +2466,7 @@ pub fn parse_reexecute_request(
             ));
         }
         for &oracle_type in bind_types {
-            match buf.read_bytes_with_length() {
+            match read_bind_bytes(&mut buf, oracle_type) {
                 Ok(raw) => binds.push(decode_bind_value(oracle_type, raw)?),
                 Err(Error::BufferUnderflow { .. }) => break,
                 Err(e) => return Err(e),
@@ -2493,6 +2536,7 @@ fn decode_bind_value(bind_type: impl Into<BindType>, raw: Option<Vec<u8>>) -> Re
         return Ok(BindValue::Null);
     };
     match oracle_type {
+        8 if raw.len() == 40 && raw.starts_with(&[0, 38]) => Ok(BindValue::Bytes(raw)),
         // National text arrives in AL16UTF16.
         1 | 8 | 9 | 96 if national => {
             if raw.len() % 2 != 0 {
@@ -2500,7 +2544,11 @@ fn decode_bind_value(bind_type: impl Into<BindType>, raw: Option<Vec<u8>>) -> Re
                     "national bind string has an odd number of bytes".into(),
                 ));
             }
-            let units = raw.as_chunks::<2>().0.iter().map(|unit| u16::from_be_bytes(*unit));
+            let units = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|unit| u16::from_be_bytes(*unit));
             char::decode_utf16(units)
                 .collect::<std::result::Result<String, _>>()
                 .map(BindValue::String)
@@ -2511,11 +2559,18 @@ fn decode_bind_value(bind_type: impl Into<BindType>, raw: Option<Vec<u8>>) -> Re
         1 | 8 | 9 | 96 => String::from_utf8(raw)
             .map(BindValue::String)
             .map_err(|e| Error::DataConversionError(format!("bind string is not UTF-8: {e}"))),
+        2 if raw.is_empty() => Ok(BindValue::Null),
         2 => decode_oracle_number(&raw).map(BindValue::Number),
         // Oracle has no zero-length RAW: an empty binary bind is NULL, which
         // is how ojdbc sends `setNull` for BLOB and RAW.
         23 if raw.is_empty() => Ok(BindValue::Null),
-        23 => Ok(BindValue::Bytes(raw)),
+        23 | 24 => Ok(BindValue::Bytes(raw)),
+        112 | 113 if raw.is_empty() => Ok(BindValue::Null),
+        112 | 113 if raw.len() == 40 && raw.starts_with(&[0, 38]) => Ok(BindValue::Bytes(raw)),
+        113 => Ok(BindValue::Bytes(raw)),
+        112 => String::from_utf8(raw)
+            .map(BindValue::String)
+            .map_err(|_| Error::DataConversionError("invalid CLOB text".into())),
         12 | 180 | 181 | 231 => decode_oracle_temporal(&raw, oracle_type),
         101 => {
             let mut bytes: [u8; 8] = raw.try_into().map_err(|_| {
@@ -3291,8 +3346,12 @@ fn build_query_response_inner(
     // RowData
     for row in rows.rows() {
         buf.write_u8(0x07); // RowData
-        for (i, _col) in columns.iter().enumerate() {
-            buf.write_bytes_with_length(row.get(i));
+        for (i, col) in columns.iter().enumerate() {
+            if newer_describe_framing && !oci_dialect {
+                write_jdbc_cell(&mut buf, col, row.get(i));
+            } else {
+                buf.write_bytes_with_length(row.get(i));
+            }
         }
     }
 
@@ -3527,7 +3586,31 @@ pub(crate) fn write_jdbc_row_header(buf: &mut WriteBuffer, rows: usize) {
     write_dalc(buf, &[]); // trailing DALC
 }
 
+/// ojdbc reads LONG and LONG RAW as a stream, including a terminating
+/// chunk and two trailing status values. Ordinary CLR framing leaves the
+/// accessor reading the next TTC message as part of the value.
+fn write_jdbc_cell(buf: &mut WriteBuffer, column: &ColumnMeta, value: Option<&[u8]>) {
+    if !matches!(column.oracle_type, 8 | 24) {
+        buf.write_bytes_with_length(value);
+        return;
+    }
+    match value {
+        None => buf.write_bytes_with_length(None),
+        Some(bytes) => {
+            buf.write_u8(0xfe);
+            for chunk in bytes.chunks(32767) {
+                buf.write_ub4(chunk.len() as u32);
+                buf.write_bytes(chunk);
+            }
+            buf.write_ub4(0);
+            buf.write_ub2(0);
+            buf.write_ub2(0);
+        }
+    }
+}
+
 pub fn build_fetch_response_jdbc(
+    columns: &[ColumnMeta],
     rows: &RowBatch,
     cursor_id: u16,
     has_more: bool,
@@ -3540,8 +3623,8 @@ pub fn build_fetch_response_jdbc(
     }
     for row in rows.rows() {
         buf.write_u8(0x07); // RowData
-        for field in row.iter() {
-            buf.write_bytes_with_length(field);
+        for (column, field) in columns.iter().zip(row.iter()) {
+            write_jdbc_cell(&mut buf, column, field);
         }
     }
     let (code, msg): (u32, Option<&str>) = if has_more {
@@ -3599,6 +3682,7 @@ pub fn build_plsql_response(
     outputs: &[(usize, PlsqlOutWire<'_>)],
     newer_describe_framing: bool,
     req_seq: u8,
+    cursor_id: u16,
 ) -> Bytes {
     const TNS_MSG_TYPE_IO_VECTOR: u8 = 0x0b;
     const TNS_MSG_TYPE_ROW_DATA: u8 = 0x07;
@@ -3669,7 +3753,7 @@ pub fn build_plsql_response(
     buf.write_ub2(3); // al8o4l count — ojdbc reads [0..2] unconditionally
     buf.write_ub4(0); // [0] out-SCN low bits
     buf.write_ub4(0); // [1] out-SCN high bits
-    buf.write_ub4(0); // [2] cursor id of the block statement itself
+    buf.write_ub4(cursor_id as u32); // cursor id of the block statement
     buf.write_ub2(0); // al8txl bytes
     buf.write_ub2(0); // key/value pair count
     if newer_describe_framing {
@@ -3685,7 +3769,7 @@ pub fn build_plsql_response(
 
     // --- End of call + end of response ---
     if newer_describe_framing {
-        write_end_of_call_jdbc(&mut buf, 0, None, 0, false, req_seq, 0, 0);
+        write_end_of_call_jdbc(&mut buf, 0, None, 0, false, req_seq, cursor_id, 0);
     } else {
         write_end_of_call_ext(&mut buf, 0, None, 0, false, true, 0);
         buf.write_u8(TTC_MSG_END_OF_RESPONSE);
@@ -3971,10 +4055,10 @@ pub fn build_returning_response(
 
 /// DML/DDL acknowledgement for ojdbc thin: the `0x04` end-of-call carries the
 /// affected-row count and needs no trailing STATUS.
-pub fn build_dml_response_jdbc(rows_affected: u64, req_seq: u8) -> Bytes {
+pub fn build_dml_response_jdbc(rows_affected: u64, req_seq: u8, cursor_id: u16) -> Bytes {
     let mut buf = WriteBuffer::new();
     buf.write_u16_be(0); // data flags
-    write_end_of_call_jdbc(&mut buf, 0, None, rows_affected, false, req_seq, 0, 0);
+    write_end_of_call_jdbc(&mut buf, 0, None, rows_affected, false, req_seq, cursor_id, 0);
     buf.freeze()
 }
 
@@ -4786,7 +4870,10 @@ pub fn encode_oracle_number_decimal(value: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     fn unhex(h: &str) -> Vec<u8> {
-        (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     // Offers captured from ojdbc11 23.5.0.24.07 thin (Java 25) connecting to
@@ -4801,7 +4888,10 @@ mod tests {
     fn real_ojdbc_offers_are_classified_by_their_algorithm_lists() {
         use super::{AnoLevel, parse_ano_request};
         let r = parse_ano_request(&unhex(OJDBC_DEFAULT)).unwrap();
-        assert_eq!((r.encryption, r.integrity), (Some(AnoLevel::Accepted), Some(AnoLevel::Accepted)));
+        assert_eq!(
+            (r.encryption, r.integrity),
+            (Some(AnoLevel::Accepted), Some(AnoLevel::Accepted))
+        );
         assert_eq!(r.unsatisfiable_requirement(), None);
         let r = parse_ano_request(&unhex(OJDBC_ENC_REQUIRED)).unwrap();
         assert_eq!(r.unsatisfiable_requirement(), Some("encryption"));
@@ -4809,15 +4899,24 @@ mod tests {
         assert_eq!(r.unsatisfiable_requirement(), Some("crypto-checksumming"));
         let mut truncated = unhex(OJDBC_DEFAULT);
         truncated.truncate(40);
-        assert!(parse_ano_request(&truncated).is_err(), "unreadable offers are errors; the server keeps the null reply");
+        assert!(
+            parse_ano_request(&truncated).is_err(),
+            "unreadable offers are errors; the server keeps the null reply"
+        );
     }
 
     #[test]
     fn literal_loopback_excludes_wildcards_and_mapped_addresses() {
         use crate::credentials::is_literal_loopback as lb;
         for (ip, want) in [
-            ("127.0.0.1", true), ("127.9.9.9", true), ("::1", true), ("0.0.0.0", false), ("::", false),
-            ("::ffff:127.0.0.1", false), ("::ffff:0.0.0.0", false), ("10.0.0.5", false),
+            ("127.0.0.1", true),
+            ("127.9.9.9", true),
+            ("::1", true),
+            ("0.0.0.0", false),
+            ("::", false),
+            ("::ffff:127.0.0.1", false),
+            ("::ffff:0.0.0.0", false),
+            ("10.0.0.5", false),
         ] {
             assert_eq!(lb(ip.parse().unwrap()), want, "{ip}");
         }
@@ -4841,7 +4940,6 @@ mod tests {
         assert_eq!(bytes.len(), 1 + 3 + 300 + 1);
         assert_eq!(bytes[bytes.len() - 1], 0);
     }
-
 
     #[test]
     fn oci_autocommit_bits_are_decoded() {
@@ -5043,27 +5141,14 @@ mod tests {
     #[test]
     fn execute_count_validation_bounds_allocations_before_decoding() {
         // Positive: a strict thin Execute with one NUMBER bind parses.
-        let valid = thin_execute_frame(
-            "SELECT :1 FROM DUAL",
-            1,
-            2,
-            &[Some(vec![0xc1, 0x02])],
-            1,
-            1,
-        );
+        let valid =
+            thin_execute_frame("SELECT :1 FROM DUAL", 1, 2, &[Some(vec![0xc1, 0x02])], 1, 1);
         let parsed = parse_execute_request(&valid).expect("valid execute");
         assert_eq!(parsed.bind_types, vec![super::BindType::from(2)]);
         assert_eq!(parsed.binds, vec![BindValue::Number("1".into())]);
 
         // A long string bind value uses oracle-rs's unterminated long form.
-        let long = thin_execute_frame(
-            "SELECT :1 FROM DUAL",
-            1,
-            1,
-            &[Some(vec![b'x'; 300])],
-            1,
-            1,
-        );
+        let long = thin_execute_frame("SELECT :1 FROM DUAL", 1, 1, &[Some(vec![b'x'; 300])], 1, 1);
         let parsed = parse_execute_request(&long).expect("long bind");
         assert!(matches!(&parsed.binds[0], BindValue::String(s) if s.len() == 300));
 
@@ -5348,7 +5433,21 @@ mod tests {
             }
             encoded
         };
-        for value in [1, -1, 9, 10, 99, 100, -100, 1234, -98765, 1_000_000, i64::MAX, i64::MIN, i64::MIN + 1] {
+        for value in [
+            1,
+            -1,
+            9,
+            10,
+            99,
+            100,
+            -100,
+            1234,
+            -98765,
+            1_000_000,
+            i64::MAX,
+            i64::MIN,
+            i64::MIN + 1,
+        ] {
             assert_eq!(encode_oracle_number_i64(value), by_text(value), "{value}");
         }
         assert_eq!(encode_oracle_number_i64(1), [0xC1, 0x02]);
@@ -5376,13 +5475,32 @@ mod tests {
             assert_eq!(actual, normalized, "{expected}");
         }
         for expected in [
-            "0.000123", "123000", "-98765.4321", "1.000001", "99999999999999999999",
-            "-0.1", "100.01", "7",
+            "0.000123",
+            "123000",
+            "-98765.4321",
+            "1.000001",
+            "99999999999999999999",
+            "-0.1",
+            "100.01",
+            "7",
         ] {
             let encoded = encode_oracle_number_decimal(expected).unwrap();
             assert_eq!(decode_oracle_number(&encoded).unwrap(), expected);
         }
-        for value in [i64::MIN + 1, -1_000_000, -101, -10, 0, 9, 10, 99, 100, 101, 1_000_000, i64::MAX] {
+        for value in [
+            i64::MIN + 1,
+            -1_000_000,
+            -101,
+            -10,
+            0,
+            9,
+            10,
+            99,
+            100,
+            101,
+            1_000_000,
+            i64::MAX,
+        ] {
             let encoded = encode_oracle_number_i64(value);
             assert_eq!(decode_oracle_number(&encoded).unwrap(), value.to_string());
         }
@@ -5502,7 +5620,8 @@ mod tests {
                 position: 1,
             },
         ];
-        let rows: crate::rows::RowBatch = vec![vec![Some(vec![0xc1, 0x08]), Some(b"xy".to_vec())]].into();
+        let rows: crate::rows::RowBatch =
+            vec![vec![Some(vec![0xc1, 0x08]), Some(b"xy".to_vec())]].into();
         let got = build_query_response_oci(&cols, &rows, 3, false, 0);
 
         let want = hex_bytes(
@@ -5577,6 +5696,11 @@ mod tests {
 
     #[test]
     fn an_empty_raw_bind_is_null() {
+        for ty in [112, 113] {
+            assert_eq!(super::decode_bind_value(ty, Some(Vec::new())).unwrap(), BindValue::Null);
+        }
+        assert_eq!(super::decode_bind_value(2, Some(Vec::new())).unwrap(), BindValue::Null);
+        assert!(super::decode_bind_value(2, Some(vec![0xc1, 0xff])).is_err());
         assert_eq!(
             super::decode_bind_value(23, Some(Vec::new())).unwrap(),
             BindValue::Null
