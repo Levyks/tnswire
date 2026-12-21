@@ -1667,7 +1667,8 @@ async fn handle_connection<R: AsyncRuntime>(
     // A cached JDBC query can reexecute with zero iterations after a bind
     // descriptor change. Keep its last requested batch size even after EOF,
     // since an empty first batch is interpreted as EOF by older ojdbc.
-    let mut query_prefetch: FifoCache<String, u32> = FifoCache::new(config.max_cached_statements);
+    let mut query_prefetch: FifoCache<u16, (String, u32)> =
+        FifoCache::new(config.max_cached_statements.max(config.max_cursors_per_session));
 
     // 9. Main command loop. Multiple server cursors may be live at once so a
     // JDBC/ODP.NET statement-cache re-execute can name a cursor that still
@@ -2131,8 +2132,47 @@ async fn handle_connection<R: AsyncRuntime>(
                             continue;
                         }
                     };
-                    if (oci_dialect || newer_describe_framing) && func_code != 0x5E {
-                        // Re-execute: reuse the cursor id assigned to this SQL.
+                    if newer_describe_framing && !oci_dialect {
+                        if func_code != 0x5E {
+                            if let Some(id) = wire::parse_reexecute_cursor_id(&payload) {
+                                cursor_id = id;
+                            }
+                        } else if !execute.sql.is_empty() {
+                            let named = wire::parse_execute_cursor_id(&payload).filter(|id| {
+                                oci_id_to_sql.get(id).is_some_and(|entry| entry.0 == execute.sql)
+                            });
+                            cursor_id = if let Some(id) = named {
+                                id
+                            } else {
+                                // A fresh SQL-bearing Execute is a distinct
+                                // statement even if another statement has the
+                                // same SQL and a different fetch size.
+                                let mut allocated = None;
+                                for _ in 0..u16::MAX {
+                                    let id = oci_next_cursor_id;
+                                    oci_next_cursor_id =
+                                        oci_next_cursor_id.wrapping_add(1).max(3);
+                                    if !cursors.contains_key(&id)
+                                        && oci_id_to_sql.get(&id).is_none()
+                                    {
+                                        allocated = Some(id);
+                                        break;
+                                    }
+                                }
+                                let Some(id) = allocated else {
+                                    write_error_response(
+                                        &mut tns, &hooks, oci_dialect,
+                                        response_completion, newer_describe_framing,
+                                        1000, "ORA-01000: maximum open cursors exceeded",
+                                        0, req_seq,
+                                    ).await?;
+                                    continue;
+                                };
+                                query_prefetch.insert(id, (execute.sql.clone(), 0));
+                                id
+                            };
+                        }
+                    } else if (oci_dialect || newer_describe_framing) && func_code != 0x5E {
                         if let Some(id) = oci_cursor_ids.get(&execute.sql) {
                             cursor_id = *id;
                         }
@@ -2148,7 +2188,7 @@ async fn handle_connection<R: AsyncRuntime>(
                         };
                         last_execute = Some(Arc::clone(&entry));
                         oci_seq_to_sql.insert(req_seq, Arc::clone(&entry));
-                        if oci_dialect || newer_describe_framing {
+                        if oci_dialect {
                             cursor_id = match oci_cursor_ids.get(&execute.sql) {
                                 Some(id) => *id,
                                 None => {
@@ -2158,10 +2198,8 @@ async fn handle_connection<R: AsyncRuntime>(
                                     id
                                 }
                             };
-                            oci_id_to_sql.insert(cursor_id, Arc::clone(&entry));
-                        } else {
-                            oci_id_to_sql.insert(cursor_id, Arc::clone(&entry));
                         }
+                        oci_id_to_sql.insert(cursor_id, entry);
                     }
 
                     // `RETURNING … INTO :out` DML: strip the `INTO` clause so
@@ -2298,7 +2336,7 @@ async fn handle_connection<R: AsyncRuntime>(
                     match outcome {
                         Ok(crate::contract::Reply::Rows(cur)) => {
                             if execute.prefetch != 0 {
-                                query_prefetch.insert(execute.sql.clone(), execute.prefetch);
+                                query_prefetch.insert(cursor_id, (execute.sql.clone(), execute.prefetch));
                             }
                             let mut cur = BufferedCursor::new(cur);
                             // Replace this cursor id only; other open cursors
@@ -2382,7 +2420,9 @@ async fn handle_connection<R: AsyncRuntime>(
                                 && execute.prefetch == 0
                                 && wire::execute_frame_has_no_sql(&payload)
                             {
-                                query_prefetch.get(&execute.sql).copied().unwrap_or(0)
+                                query_prefetch.get(&cursor_id)
+                                    .filter(|(sql, _)| *sql == execute.sql)
+                                    .map_or(0, |(_, count)| *count)
                             } else {
                                 execute.prefetch
                             };
@@ -2664,9 +2704,9 @@ async fn handle_connection<R: AsyncRuntime>(
                         && req_rows > 0
                         && wire::parse_fetch_request(&payload).is_ok()
                         && let Some((sql, _)) = oci_id_to_sql.get(&fetch_cid).map(|entry| &**entry)
-                        && query_prefetch.get(sql).is_some()
+                        && query_prefetch.get(&fetch_cid).is_some_and(|(cached, _)| cached == sql)
                     {
-                        query_prefetch.insert(sql.clone(), req_rows);
+                        query_prefetch.insert(fetch_cid, (sql.clone(), req_rows));
                     }
                     let batch = if oci_dialect {
                         (req_rows.clamp(1, 500)) as usize
