@@ -3284,7 +3284,7 @@ fn build_query_response_inner(
 
     // ojdbc's execute+fetch response frames rows as a RowHeader (`0x06`)
     // then one `0x07` RowData each.
-    if newer_describe_framing && !rows.is_empty() {
+    if newer_describe_framing && (!rows.is_empty() || has_more) {
         write_jdbc_row_header(&mut buf, rows.len());
     }
 
