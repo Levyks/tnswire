@@ -1664,6 +1664,9 @@ async fn handle_connection<R: AsyncRuntime>(
     // reexecute; the cache is bounded per W1.1.
     let mut statements: FifoCache<String, std::sync::Arc<crate::contract::Statement>> =
         FifoCache::new(config.max_cached_statements);
+    // Only a previously returned row cursor qualifies for cached-query
+    // recovery. DML with zero iterations must retain its normal execution path.
+    let mut query_statements: FifoCache<String, ()> = FifoCache::new(config.max_cached_statements);
 
     // 9. Main command loop. Multiple server cursors may be live at once so a
     // JDBC/ODP.NET statement-cache re-execute can name a cursor that still
@@ -2138,6 +2141,7 @@ async fn handle_connection<R: AsyncRuntime>(
                         && func_code == 0x5E
                         && wire::execute_frame_has_no_sql(&payload)
                         && execute.prefetch == 0
+                        && query_statements.get(&execute.sql).is_some()
                     {
                         write_error_response(
                             &mut tns,
@@ -2319,6 +2323,7 @@ async fn handle_connection<R: AsyncRuntime>(
                     }
                     match outcome {
                         Ok(crate::contract::Reply::Rows(cur)) => {
+                            query_statements.insert(execute.sql.clone(), ());
                             let mut cur = BufferedCursor::new(cur);
                             // Replace this cursor id only; other open cursors
                             // stay live. The cursor already exists — for lazy
