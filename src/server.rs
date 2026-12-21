@@ -1113,9 +1113,9 @@ fn first_batch_rows(oci_dialect: bool, response_completion: bool, prefetch: u32)
         2
     } else if !response_completion {
         (prefetch as usize).clamp(DEFAULT_BATCH, MAX_BATCH)
-    } else if prefetch == 0 {
-        DEFAULT_BATCH
     } else {
+        // A modern Execute with zero iterations requests metadata only. The
+        // client issues Fetch with its own row count after the describe.
         (prefetch as usize).min(MAX_BATCH)
     }
 }
@@ -3530,7 +3530,7 @@ mod tests {
         assert_eq!(first_batch_rows(false, false, 200), 200);
         assert_eq!(first_batch_rows(false, false, 50_000), 50_000);
         assert_eq!(first_batch_rows(false, false, u32::MAX), 50_000);
-        assert_eq!(first_batch_rows(false, true, 0), 100);
+        assert_eq!(first_batch_rows(false, true, 0), 0);
         assert_eq!(first_batch_rows(false, true, 1), 1);
         assert_eq!(first_batch_rows(false, true, 200_000), 50_000);
     }
