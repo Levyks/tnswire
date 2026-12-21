@@ -1977,6 +1977,13 @@ async fn handle_connection<R: AsyncRuntime>(
                                             .or_else(|_| {
                                                 wire::parse_reexecute_request(&payload, sql, types)
                                             })
+                                            .and_then(|mut request| {
+                                                // The value scan cannot read the preamble.
+                                                // A cached 0x5e still carries the client's
+                                                // requested row count in the Execute header.
+                                                request.prefetch = wire::execute_prefetch(&payload)?;
+                                                Ok(request)
+                                            })
                                     }
                                     None => wire::parse_execute_request(&payload),
                                 }

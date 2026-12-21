@@ -1116,6 +1116,30 @@ pub fn parse_execute_cursor_id(payload: &[u8]) -> Option<u16> {
     .filter(|id| *id != 0)
 }
 
+/// Row count in a thin Execute (0x5e) preamble, including a cached
+/// statement re-parse without SQL. Unlike REEXECUTE, Execute has options,
+/// SQL pointer/length and array pointers before the prefetch fields.
+pub fn execute_prefetch(payload: &[u8]) -> Result<u32> {
+    let mut buf = ReadBuffer::from_slice(payload);
+    buf.read_u16_be()?;
+    let message = buf.read_u8()?;
+    let function = buf.read_u8()?;
+    buf.read_u8()?; // sequence
+    if message != 0x03 || function != 0x5e {
+        return Err(Error::Protocol("expected thin Execute preamble".into()));
+    }
+    buf.read_ub4()?; // execute options
+    buf.read_ub4()?; // cursor id
+    buf.read_u8()?; // SQL pointer
+    buf.read_ub4()?; // SQL length
+    buf.read_u8()?; // al8i4 pointer
+    buf.read_ub4()?; // al8i4 length
+    buf.read_u8()?; // al8o4 pointer
+    buf.read_u8()?; // al8o4l pointer
+    buf.read_ub4()?; // prefetch buffer size
+    buf.read_ub4() // prefetch rows
+}
+
 /// Oracle's per-statement bind limit (ORA-01745 above it). A long IN-list or
 /// a wide batch easily exceeds a smaller ad-hoc cap.
 pub(crate) const MAX_BINDS: usize = 65_535;
@@ -5186,6 +5210,31 @@ mod tests {
             let inner = super::strip_piggyback(&payload).expect("embedded call found");
             assert_eq!(&inner[..2], &[0x03, func]);
         }
+    }
+
+    #[test]
+    fn cached_execute_retains_its_own_prefetch_count() {
+        for count in [0, 1, 10, 200, 65_536] {
+            let mut buf = crate::buffer::WriteBuffer::new();
+            buf.write_u16_be(0);
+            buf.write_u8(0x03);
+            buf.write_u8(0x5e);
+            buf.write_u8(1);
+            buf.write_ub4(0); // execute options
+            buf.write_ub4(1); // cursor
+            buf.write_u8(0); // no SQL
+            buf.write_ub4(0);
+            buf.write_u8(0);
+            buf.write_ub4(13);
+            buf.write_u8(0);
+            buf.write_u8(0);
+            buf.write_ub4(0);
+            buf.write_ub4(count);
+            let bytes = buf.freeze();
+            assert_eq!(super::execute_prefetch(&bytes).unwrap(), count);
+            assert!(super::execute_prefetch(&bytes[..bytes.len() - 1]).is_err());
+        }
+        assert!(super::execute_prefetch(&[0, 0, 3, 0x4e, 1]).is_err());
     }
 
     #[test]
