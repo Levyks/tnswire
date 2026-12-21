@@ -1664,9 +1664,10 @@ async fn handle_connection<R: AsyncRuntime>(
     // reexecute; the cache is bounded per W1.1.
     let mut statements: FifoCache<String, std::sync::Arc<crate::contract::Statement>> =
         FifoCache::new(config.max_cached_statements);
-    // Only a previously returned row cursor qualifies for cached-query
-    // recovery. DML with zero iterations must retain its normal execution path.
-    let mut query_statements: FifoCache<String, ()> = FifoCache::new(config.max_cached_statements);
+    // A cached JDBC query can reexecute with zero iterations after a bind
+    // descriptor change. Keep its last requested batch size even after EOF,
+    // since an empty first batch is interpreted as EOF by older ojdbc.
+    let mut query_prefetch: FifoCache<String, u32> = FifoCache::new(config.max_cached_statements);
 
     // 9. Main command loop. Multiple server cursors may be live at once so a
     // JDBC/ODP.NET statement-cache re-execute can name a cursor that still
@@ -2130,33 +2131,6 @@ async fn handle_connection<R: AsyncRuntime>(
                             continue;
                         }
                     };
-                    // A cached thin JDBC Execute can carry zero iterations when
-                    // its bind descriptors change. Evict that cached statement
-                    // instead of returning an empty first batch: older ojdbc
-                    // interprets an empty batch as EOF and never sends Fetch.
-                    // ORA-01003 asks the client to reparse with its normal
-                    // prefetch count without exceeding the requested batch.
-                    if !oci_dialect
-                        && newer_describe_framing
-                        && func_code == 0x5E
-                        && wire::execute_frame_has_no_sql(&payload)
-                        && execute.prefetch == 0
-                        && query_statements.get(&execute.sql).is_some()
-                    {
-                        write_error_response(
-                            &mut tns,
-                            &hooks,
-                            oci_dialect,
-                            response_completion,
-                            newer_describe_framing,
-                            1003,
-                            "ORA-01003: no statement parsed",
-                            0,
-                            req_seq,
-                        )
-                        .await?;
-                        continue;
-                    }
                     if (oci_dialect || newer_describe_framing) && func_code != 0x5E {
                         // Re-execute: reuse the cursor id assigned to this SQL.
                         if let Some(id) = oci_cursor_ids.get(&execute.sql) {
@@ -2323,7 +2297,9 @@ async fn handle_connection<R: AsyncRuntime>(
                     }
                     match outcome {
                         Ok(crate::contract::Reply::Rows(cur)) => {
-                            query_statements.insert(execute.sql.clone(), ());
+                            if execute.prefetch != 0 {
+                                query_prefetch.insert(execute.sql.clone(), execute.prefetch);
+                            }
                             let mut cur = BufferedCursor::new(cur);
                             // Replace this cursor id only; other open cursors
                             // stay live. The cursor already exists — for lazy
@@ -2400,10 +2376,20 @@ async fn handle_connection<R: AsyncRuntime>(
                             // and delivered via Execute + client-driven Fetch.
                             // The first batch honors the client's
                             // prefetch/array size.
+                            let prefetch = if !oci_dialect
+                                && newer_describe_framing
+                                && func_code == 0x5E
+                                && execute.prefetch == 0
+                                && wire::execute_frame_has_no_sql(&payload)
+                            {
+                                query_prefetch.get(&execute.sql).copied().unwrap_or(0)
+                            } else {
+                                execute.prefetch
+                            };
                             let batch = first_batch_rows(
                                 oci_dialect,
                                 response_completion,
-                                execute.prefetch,
+                                prefetch,
                             );
                             match race_break(
                                 &mut tns,
