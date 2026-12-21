@@ -2127,6 +2127,32 @@ async fn handle_connection<R: AsyncRuntime>(
                             continue;
                         }
                     };
+                    // A cached thin JDBC Execute can carry zero iterations when
+                    // its bind descriptors change. Evict that cached statement
+                    // instead of returning an empty first batch: older ojdbc
+                    // interprets an empty batch as EOF and never sends Fetch.
+                    // ORA-01003 asks the client to reparse with its normal
+                    // prefetch count without exceeding the requested batch.
+                    if !oci_dialect
+                        && newer_describe_framing
+                        && func_code == 0x5E
+                        && wire::execute_frame_has_no_sql(&payload)
+                        && execute.prefetch == 0
+                    {
+                        write_error_response(
+                            &mut tns,
+                            &hooks,
+                            oci_dialect,
+                            response_completion,
+                            newer_describe_framing,
+                            1003,
+                            "ORA-01003: no statement parsed",
+                            0,
+                            req_seq,
+                        )
+                        .await?;
+                        continue;
+                    }
                     if (oci_dialect || newer_describe_framing) && func_code != 0x5E {
                         // Re-execute: reuse the cursor id assigned to this SQL.
                         if let Some(id) = oci_cursor_ids.get(&execute.sql) {
