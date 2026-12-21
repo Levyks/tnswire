@@ -1232,7 +1232,9 @@ impl From<u8> for BindType {
 fn read_thin_bind_descriptor_tail(buf: &mut ReadBuffer) -> Result<u8> {
     buf.read_u8()?; // flags
     buf.read_u8()?; // precision
-    buf.read_u8()?; // scale
+    // JDBC encodes a nonzero scale as a compact signed integer. In particular
+    // TIMESTAMP binds use scale 9, encoded as [1, 9].
+    buf.read_sb2()?; // scale
     buf.read_ub4()?; // buffer size
     buf.read_ub4()?; // array elements
     buf.read_ub8()?; // continuation flags
@@ -5210,6 +5212,18 @@ mod tests {
             let inner = super::strip_piggyback(&payload).expect("embedded call found");
             assert_eq!(&inner[..2], &[0x03, func]);
         }
+    }
+
+    #[test]
+    fn jdbc_timestamp_bind_descriptor_reads_compact_scale() {
+        // JDBC TIMESTAMP(9): the nonzero scale is encoded as [1, 9].
+        let tail = [
+            0x03, 0x00, 0x01, 0x09, 0x01, 0x0b, 0x00, 0x04, 0x08, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut buf = crate::buffer::ReadBuffer::from_slice(&tail);
+        assert_eq!(super::read_thin_bind_descriptor_tail(&mut buf).unwrap(), 0);
+        assert_eq!(buf.remaining(), 0);
     }
 
     #[test]
