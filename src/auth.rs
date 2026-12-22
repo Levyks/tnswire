@@ -1,8 +1,7 @@
 use aes::cipher::KeyIvInit;
-use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, block_padding::Pkcs7};
 use md5::{Digest as Md5Digest, Md5};
 use pbkdf2::pbkdf2_hmac;
-use rand::RngCore;
 use sha1::Sha1;
 use sha2::Sha512;
 
@@ -39,9 +38,9 @@ pub struct AuthState {
 impl AuthState {
     pub fn new_11g(password: impl Into<Vec<u8>>) -> Self {
         let mut vfr = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut vfr);
+        rand::fill(&mut vfr);
         let mut server_a = vec![0u8; 48];
-        rand::thread_rng().fill_bytes(&mut server_a);
+        rand::fill(&mut server_a);
         Self {
             verifier: Verifier::V11G,
             secret: AuthMaterial::Password(password.into()),
@@ -56,11 +55,11 @@ impl AuthState {
 
     pub fn new_12c(password: impl Into<Vec<u8>>) -> Self {
         let mut vfr = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut vfr);
+        rand::fill(&mut vfr);
         let mut server_a = vec![0u8; 32];
-        rand::thread_rng().fill_bytes(&mut server_a);
+        rand::fill(&mut server_a);
         let mut csk_salt = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut csk_salt);
+        rand::fill(&mut csk_salt);
         Self {
             verifier: Verifier::V12C,
             secret: AuthMaterial::Password(password.into()),
@@ -75,7 +74,7 @@ impl AuthState {
 
     pub fn new_11g_from_verifier(salt_11g: [u8; 16], hash_11g: [u8; 24]) -> Self {
         let mut server_a = vec![0u8; 48];
-        rand::thread_rng().fill_bytes(&mut server_a);
+        rand::fill(&mut server_a);
         Self {
             verifier: Verifier::V11G,
             secret: AuthMaterial::Verifier11g(hash_11g),
@@ -90,9 +89,9 @@ impl AuthState {
 
     pub fn new_12c_from_verifier(salt_12c: [u8; 16], rounds_12c: u32, key_12c: [u8; 64]) -> Self {
         let mut server_a = vec![0u8; 32];
-        rand::thread_rng().fill_bytes(&mut server_a);
+        rand::fill(&mut server_a);
         let mut csk_salt = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut csk_salt);
+        rand::fill(&mut csk_salt);
         Self {
             verifier: Verifier::V12C,
             secret: AuthMaterial::Verifier12c(key_12c),
@@ -340,57 +339,57 @@ fn md5(data: &[u8]) -> Vec<u8> {
 }
 
 fn aes192_encrypt_no_padding(key: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    let cipher = Aes192CbcEnc::new(key.into(), &ZERO_IV.into());
+    let cipher = Aes192CbcEnc::new_from_slices(key, &ZERO_IV).expect("AES-192 key length");
     let mut buffer = plaintext.to_vec();
     let len = buffer.len();
     cipher
-        .encrypt_padded_mut::<cbc::cipher::block_padding::NoPadding>(&mut buffer, len)
+        .encrypt_padded::<cbc::cipher::block_padding::NoPadding>(&mut buffer, len)
         .expect("encrypt")
         .to_vec()
 }
 
 fn aes192_decrypt_no_padding(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-    let cipher = Aes192CbcDec::new(key.into(), &ZERO_IV.into());
+    let cipher = Aes192CbcDec::new_from_slices(key, &ZERO_IV).expect("AES-192 key length");
     let mut buffer = ciphertext.to_vec();
     cipher
-        .decrypt_padded_mut::<cbc::cipher::block_padding::NoPadding>(&mut buffer)
+        .decrypt_padded::<cbc::cipher::block_padding::NoPadding>(&mut buffer)
         .map(|value| value.to_vec())
         .map_err(|_| "invalid AES-192 session-key ciphertext".to_string())
 }
 
 fn aes192_decrypt_pkcs7(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-    let cipher = Aes192CbcDec::new(key.into(), &ZERO_IV.into());
+    let cipher = Aes192CbcDec::new_from_slices(key, &ZERO_IV).expect("AES-192 key length");
     let mut buffer = ciphertext.to_vec();
     cipher
-        .decrypt_padded_mut::<Pkcs7>(&mut buffer)
+        .decrypt_padded::<Pkcs7>(&mut buffer)
         .map(|value| value.to_vec())
         .map_err(|_| "invalid AES-192 password proof".to_string())
 }
 
 fn aes256_encrypt_no_padding(key: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    let cipher = Aes256CbcEnc::new(key.into(), &ZERO_IV.into());
+    let cipher = Aes256CbcEnc::new_from_slices(key, &ZERO_IV).expect("AES-256 key length");
     let mut buffer = plaintext.to_vec();
     let len = buffer.len();
     cipher
-        .encrypt_padded_mut::<cbc::cipher::block_padding::NoPadding>(&mut buffer, len)
+        .encrypt_padded::<cbc::cipher::block_padding::NoPadding>(&mut buffer, len)
         .expect("encrypt")
         .to_vec()
 }
 
 fn aes256_decrypt_no_padding(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-    let cipher = Aes256CbcDec::new(key.into(), &ZERO_IV.into());
+    let cipher = Aes256CbcDec::new_from_slices(key, &ZERO_IV).expect("AES-256 key length");
     let mut buffer = ciphertext.to_vec();
     cipher
-        .decrypt_padded_mut::<cbc::cipher::block_padding::NoPadding>(&mut buffer)
+        .decrypt_padded::<cbc::cipher::block_padding::NoPadding>(&mut buffer)
         .map(|value| value.to_vec())
         .map_err(|_| "invalid AES-256 session-key ciphertext".to_string())
 }
 
 fn aes256_decrypt_pkcs7(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-    let cipher = Aes256CbcDec::new(key.into(), &ZERO_IV.into());
+    let cipher = Aes256CbcDec::new_from_slices(key, &ZERO_IV).expect("AES-256 key length");
     let mut buffer = ciphertext.to_vec();
     cipher
-        .decrypt_padded_mut::<Pkcs7>(&mut buffer)
+        .decrypt_padded::<Pkcs7>(&mut buffer)
         .map(|value| value.to_vec())
         .map_err(|_| "invalid AES-256 password proof".to_string())
 }
@@ -434,21 +433,21 @@ mod tests {
     }
 
     fn aes192_encrypt_pkcs7(key: &[u8], plaintext: &[u8]) -> Vec<u8> {
-        let cipher = Aes192CbcEnc::new(key.into(), &ZERO_IV.into());
+        let cipher = Aes192CbcEnc::new_from_slices(key, &ZERO_IV).expect("AES-192 key length");
         let mut buffer = vec![0u8; plaintext.len() + 16];
         buffer[..plaintext.len()].copy_from_slice(plaintext);
         cipher
-            .encrypt_padded_mut::<Pkcs7>(&mut buffer, plaintext.len())
+            .encrypt_padded::<Pkcs7>(&mut buffer, plaintext.len())
             .expect("encrypt")
             .to_vec()
     }
 
     fn aes256_encrypt_pkcs7(key: &[u8], plaintext: &[u8]) -> Vec<u8> {
-        let cipher = Aes256CbcEnc::new(key.into(), &ZERO_IV.into());
+        let cipher = Aes256CbcEnc::new_from_slices(key, &ZERO_IV).expect("AES-256 key length");
         let mut buffer = vec![0u8; plaintext.len() + 16];
         buffer[..plaintext.len()].copy_from_slice(plaintext);
         cipher
-            .encrypt_padded_mut::<Pkcs7>(&mut buffer, plaintext.len())
+            .encrypt_padded::<Pkcs7>(&mut buffer, plaintext.len())
             .expect("encrypt")
             .to_vec()
     }
