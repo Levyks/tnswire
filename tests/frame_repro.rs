@@ -95,7 +95,7 @@ fn ojdbc11_close_frame_strips_to_inner_function() {
 /// NPE inside T4CTTIrxd.unmarshal).
 #[test]
 fn plsql_response_without_outbinds_omits_row_data() {
-    let response = wire::build_plsql_response(2, &[], true, 0);
+    let response = wire::build_plsql_response(2, &[], true, 0, 0);
     assert!(
         !response.contains(&0x07),
         "no row-data message type in an empty-outputs response"
@@ -104,7 +104,7 @@ fn plsql_response_without_outbinds_omits_row_data() {
     use tnswire::wire::PlsqlOutWire;
     let scalar = Some(vec![0xc1u8, 0x02]);
     let outputs = [(0usize, PlsqlOutWire::Scalar(&scalar))];
-    let with_out = wire::build_plsql_response(1, &outputs, true, 0);
+    let with_out = wire::build_plsql_response(1, &outputs, true, 0, 0);
     assert!(
         with_out.contains(&0x07),
         "row-data message present when out binds exist"
