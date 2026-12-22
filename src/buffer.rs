@@ -72,18 +72,18 @@ impl<'a> ReadBuffer<'a> {
                 limit: max_items as u64,
             });
         }
-        let by_bytes = available.checked_div(min_bytes_per_item).unwrap_or(declared);
+        let by_bytes = available
+            .checked_div(min_bytes_per_item)
+            .unwrap_or(declared);
         Self::checked_capacity(declared.min(by_bytes), item_size, what)
     }
 
     pub fn checked_capacity(count: usize, item_size: usize, what: &'static str) -> Result<usize> {
-        let bytes = count
-            .checked_mul(item_size)
-            .ok_or(Error::InvalidCount {
-                what,
-                declared: count as u64,
-                limit: (MAX_RETAINED_ALLOCATION / item_size.max(1)) as u64,
-            })?;
+        let bytes = count.checked_mul(item_size).ok_or(Error::InvalidCount {
+            what,
+            declared: count as u64,
+            limit: (MAX_RETAINED_ALLOCATION / item_size.max(1)) as u64,
+        })?;
         if bytes > MAX_RETAINED_ALLOCATION {
             return Err(Error::InvalidCount {
                 what,

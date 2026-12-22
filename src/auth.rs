@@ -88,11 +88,7 @@ impl AuthState {
         }
     }
 
-    pub fn new_12c_from_verifier(
-        salt_12c: [u8; 16],
-        rounds_12c: u32,
-        key_12c: [u8; 64],
-    ) -> Self {
+    pub fn new_12c_from_verifier(salt_12c: [u8; 16], rounds_12c: u32, key_12c: [u8; 64]) -> Self {
         let mut server_a = vec![0u8; 32];
         rand::thread_rng().fill_bytes(&mut server_a);
         let mut csk_salt = [0u8; 16];
@@ -230,7 +226,9 @@ impl AuthState {
             return Err(error);
         }
         let recovered = match &self.secret {
-            AuthMaterial::Password(password) => plaintext.get(16..16 + password.len()).map(<[u8]>::to_vec),
+            AuthMaterial::Password(password) => {
+                plaintext.get(16..16 + password.len()).map(<[u8]>::to_vec)
+            }
             _ => plaintext.get(16..).map(<[u8]>::to_vec),
         };
         plaintext.fill(0);
@@ -308,7 +306,11 @@ impl AuthState {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .fold(0u8, |diff, (x, y)| diff | (x ^ y))
+            == 0
 }
 
 fn password_hash_11g(password: &[u8], vfr: &[u8]) -> Vec<u8> {
@@ -473,7 +475,9 @@ mod tests {
         let server_a = aes192_decrypt_no_padding(&client_key, &server_sesskey).unwrap();
         let client_b: Vec<u8> = (0x20..0x50u8).collect(); // 48 bytes
         let client_sesskey = aes192_encrypt_no_padding(&client_key, &client_b);
-        state.set_client_sesskey(&hex_upper(&client_sesskey)).unwrap();
+        state
+            .set_client_sesskey(&hex_upper(&client_sesskey))
+            .unwrap();
 
         let xored: Vec<u8> = server_a[16..40]
             .iter()
@@ -488,7 +492,10 @@ mod tests {
         let proof_hex = hex_upper(&aes192_encrypt_pkcs7(&combo_key, &proof_plain));
         state.verify_password(&proof_hex).unwrap();
         // The plaintext the client proved is recoverable, in this verifier mode too.
-        assert_eq!(state.verify_password_recovering(&proof_hex).unwrap(), password);
+        assert_eq!(
+            state.verify_password_recovering(&proof_hex).unwrap(),
+            password
+        );
 
         let svr = state.svr_response();
         let marker = aes192_decrypt_pkcs7_client(&combo_key, &svr);
@@ -527,9 +534,15 @@ mod tests {
         let server_a = aes256_decrypt_no_padding(&client_sess_enc, &server_sesskey).unwrap();
         let client_b: Vec<u8> = (0x30..0x50u8).collect(); // 32 bytes
         let client_sesskey = aes256_encrypt_no_padding(&client_sess_enc, &client_b);
-        state.set_client_sesskey(&hex_upper(&client_sesskey)).unwrap();
+        state
+            .set_client_sesskey(&hex_upper(&client_sesskey))
+            .unwrap();
 
-        let combo_input = format!("{}{}", hex_upper(&client_b[..32]), hex_upper(&server_a[..32]));
+        let combo_input = format!(
+            "{}{}",
+            hex_upper(&client_b[..32]),
+            hex_upper(&server_a[..32])
+        );
         let combo_key = pbkdf2_sha512(
             combo_input.as_bytes(),
             &state.csk_salt.unwrap(),
@@ -542,7 +555,10 @@ mod tests {
         let proof_hex = hex_upper(&aes256_encrypt_pkcs7(&combo_key, &proof_plain));
         state.verify_password(&proof_hex).unwrap();
         // The plaintext the client proved is recoverable, in this verifier mode too.
-        assert_eq!(state.verify_password_recovering(&proof_hex).unwrap(), password);
+        assert_eq!(
+            state.verify_password_recovering(&proof_hex).unwrap(),
+            password
+        );
 
         let mut speedy_plain = vec![0x8Cu8; 16];
         speedy_plain.extend_from_slice(&client_speedy);

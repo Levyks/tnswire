@@ -13,7 +13,9 @@
 use tnswire::wire::{self, BindValue};
 
 fn captured_frame() -> Vec<u8> {
-    let hexdata = include_str!("ojdbc-plsql-execute-frame.hex").trim().to_string();
+    let hexdata = include_str!("ojdbc-plsql-execute-frame.hex")
+        .trim()
+        .to_string();
     let full: Vec<u8> = (0..hexdata.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hexdata[i..i + 2], 16).unwrap())
@@ -33,9 +35,19 @@ fn plsql_refcursor_frame_parses_with_sql_and_binds() {
 
     let declared = wire::execute_declared_sql_len(&framed).expect("declared sql len");
     let request = wire::parse_execute_request(&framed).expect("frame must parse");
-    assert_eq!(request.sql.len(), declared, "extracted sql matches declared length");
-    assert!(request.sql.starts_with("declare"), "pl/sql block extracted intact");
-    assert!(request.sql.contains("open xyzzy for"), "cursor idiom present in sql");
+    assert_eq!(
+        request.sql.len(),
+        declared,
+        "extracted sql matches declared length"
+    );
+    assert!(
+        request.sql.starts_with("declare"),
+        "pl/sql block extracted intact"
+    );
+    assert!(
+        request.sql.contains("open xyzzy for"),
+        "cursor idiom present in sql"
+    );
     assert_eq!(request.binds.len(), 4);
     assert!(
         matches!(request.binds[0], BindValue::String(ref s) if s == "SCOTT"),
@@ -68,9 +80,13 @@ fn ojdbc11_close_frame_strips_to_inner_function() {
         .collect();
     let payload = &full[8..];
     assert_eq!(payload[2], 0x11, "capture carries a piggyback prefix");
-    let inner = wire::strip_piggyback(payload).expect("piggyback strip must find the inner message");
+    let inner =
+        wire::strip_piggyback(payload).expect("piggyback strip must find the inner message");
     assert_eq!(inner[0], 0x03, "inner message is a FUNCTION message");
-    assert_eq!(inner[1], 0x60, "inner function is the ojdbc11 session-state call");
+    assert_eq!(
+        inner[1], 0x60,
+        "inner function is the ojdbc11 session-state call"
+    );
 }
 
 /// A PL/SQL block with no OUT binds must not emit the row-data message at

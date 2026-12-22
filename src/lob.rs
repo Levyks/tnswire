@@ -263,9 +263,10 @@ impl LobStore {
     }
 
     fn temp_id(&self, locator: &[u8]) -> Option<u64> {
-        (locator.len() == LOCATOR_LEN && &locator[24..28] == LOCATOR_MAGIC
+        (locator.len() == LOCATOR_LEN
+            && &locator[24..28] == LOCATOR_MAGIC
             && locator[28..36] == self.session_nonce.to_be_bytes())
-            .then(|| u64::from_be_bytes(locator[16..24].try_into().unwrap()))
+        .then(|| u64::from_be_bytes(locator[16..24].try_into().unwrap()))
     }
 
     fn create_temp(&mut self, kind: JdbcLob) -> Result<Vec<u8>> {
@@ -308,8 +309,9 @@ impl LobStore {
     }
 
     fn write_temp(&mut self, locator: &[u8], offset: u64, data: &[u8]) -> Result<()> {
-        let id =
-            self.temp_id(locator).ok_or_else(|| Error::ora(22275, "invalid temporary LOB"))?;
+        let id = self
+            .temp_id(locator)
+            .ok_or_else(|| Error::ora(22275, "invalid temporary LOB"))?;
         let (_, entry) = self
             .temps
             .get_mut(&id)
@@ -345,8 +347,9 @@ impl LobStore {
     }
 
     fn free_temp(&mut self, locator: &[u8]) -> Result<()> {
-        let id =
-            self.temp_id(locator).ok_or_else(|| Error::ora(22275, "invalid temporary LOB"))?;
+        let id = self
+            .temp_id(locator)
+            .ok_or_else(|| Error::ora(22275, "invalid temporary LOB"))?;
         let (_, entry) = self
             .temps
             .remove(&id)
@@ -374,7 +377,9 @@ impl LobStore {
             Encoding::Utf16 => {
                 let units = entry
                     .data
-                    .as_chunks::<2>().0.iter()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|v| u16::from_be_bytes([v[0], v[1]]));
                 wire::BindValue::String(
                     char::decode_utf16(units)
@@ -817,7 +822,8 @@ pub fn answer_lob_request(
         OP_WRITE => {
             let bytes = request.write_data.as_deref().unwrap_or_default();
             store.write_temp(&request.locator, request.offset, bytes)?;
-            let id = store.temp_id(&request.locator)
+            let id = store
+                .temp_id(&request.locator)
                 .ok_or_else(|| Error::ora(22275, "invalid temporary LOB"))?;
             let (kind, _) = store
                 .temps
@@ -962,7 +968,11 @@ mod tests {
         let mut store = LobStore::new(8);
         let locator = store.create_temp(JdbcLob::Nclob).unwrap();
         store.write_temp(&locator, 1, &[0xd8, 0x00]).unwrap();
-        assert!(store.resolve_bind(&mut wire::BindValue::Bytes(locator)).is_err());
+        assert!(
+            store
+                .resolve_bind(&mut wire::BindValue::Bytes(locator))
+                .is_err()
+        );
     }
 
     #[test]

@@ -130,7 +130,10 @@ impl std::fmt::Debug for ResolvedAuth {
         f.debug_struct("ResolvedAuth")
             .field("secret", &self.secret)
             .field("proof", &self.proof)
-            .field("verification", &self.verification.as_ref().map(|_| "<callback>"))
+            .field(
+                "verification",
+                &self.verification.as_ref().map(|_| "<callback>"),
+            )
             .finish()
     }
 }
@@ -164,12 +167,11 @@ pub trait CredentialSource: Send + Sync {
     /// the backend open (a database catalog) overrides it and returns the
     /// secret and the evidence from one consistent read.
     fn resolve(&self, user: &str) -> Option<ResolvedAuth> {
-        self.secret_for(user)
-            .map(|secret| ResolvedAuth {
-                secret,
-                proof: None,
-                verification: None,
-            })
+        self.secret_for(user).map(|secret| ResolvedAuth {
+            secret,
+            proof: None,
+            verification: None,
+        })
     }
 
     /// Whether this source accepts a single shared password for every user —

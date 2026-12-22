@@ -4058,7 +4058,16 @@ pub fn build_returning_response(
 pub fn build_dml_response_jdbc(rows_affected: u64, req_seq: u8, cursor_id: u16) -> Bytes {
     let mut buf = WriteBuffer::new();
     buf.write_u16_be(0); // data flags
-    write_end_of_call_jdbc(&mut buf, 0, None, rows_affected, false, req_seq, cursor_id, 0);
+    write_end_of_call_jdbc(
+        &mut buf,
+        0,
+        None,
+        rows_affected,
+        false,
+        req_seq,
+        cursor_id,
+        0,
+    );
     buf.freeze()
 }
 
@@ -5303,8 +5312,8 @@ mod tests {
     fn jdbc_timestamp_bind_descriptor_reads_compact_scale() {
         // JDBC TIMESTAMP(9): the nonzero scale is encoded as [1, 9].
         let tail = [
-            0x03, 0x00, 0x01, 0x09, 0x01, 0x0b, 0x00, 0x04, 0x08, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x03, 0x00, 0x01, 0x09, 0x01, 0x0b, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
         ];
         let mut buf = crate::buffer::ReadBuffer::from_slice(&tail);
         assert_eq!(super::read_thin_bind_descriptor_tail(&mut buf).unwrap(), 0);
@@ -5697,9 +5706,15 @@ mod tests {
     #[test]
     fn an_empty_raw_bind_is_null() {
         for ty in [112, 113] {
-            assert_eq!(super::decode_bind_value(ty, Some(Vec::new())).unwrap(), BindValue::Null);
+            assert_eq!(
+                super::decode_bind_value(ty, Some(Vec::new())).unwrap(),
+                BindValue::Null
+            );
         }
-        assert_eq!(super::decode_bind_value(2, Some(Vec::new())).unwrap(), BindValue::Null);
+        assert_eq!(
+            super::decode_bind_value(2, Some(Vec::new())).unwrap(),
+            BindValue::Null
+        );
         assert!(super::decode_bind_value(2, Some(vec![0xc1, 0xff])).is_err());
         assert_eq!(
             super::decode_bind_value(23, Some(Vec::new())).unwrap(),
